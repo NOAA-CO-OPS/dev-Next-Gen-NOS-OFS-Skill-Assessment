@@ -837,6 +837,12 @@ def _fresh_pair_int_path(prop, name_var, station_id, node, logger):
     int_path = _pair_int_path(prop, name_var, station_id, node)
     if not os.path.isfile(int_path):
         return None
+    run_window = parse_run_window(prop, logger)
+    if run_window is None:
+        return None
+    if not covers_run_window(
+            int_path, run_window[0], run_window[1], logger=logger):
+        return None
     int_extra = {'whichcast': getattr(prop, 'whichcast', None)}
     if getattr(prop, 'whichcast', None) == 'forecast_a':
         int_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
@@ -1029,7 +1035,6 @@ def _process_station_pair(i, read_station_ctl_file, read_ofs_ctl_file,
                     extra=int_extra),
                 prop.data_skill_1d_pair_path,
                 logger)
-
         # Water-level extrema (HW/LW) independent detection + ±3h pairing
         if name_var == 'wl' and prop.ofs[0] != 'l':
             mod_extrema = extract_water_level_extrema(
