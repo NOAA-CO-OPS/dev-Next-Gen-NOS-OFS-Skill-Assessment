@@ -346,12 +346,15 @@ def ofs_ctlfile_read(prop, name_var, logger):
                 cache_manifest.forget_artifact(filename, prop.control_files_path, logger)
                 cache_manifest.note_stale('model ctl')
             for i in prop.whichcasts:
-                prop.whichcast = i.lower()
+                cast_low = i.lower()
+                prop.whichcast = cast_low
                 logger.info(f'Running scripts for whichcast = {i}')
                 if prop.start_date_full.find('T') == -1:
                     prop.start_date_full = prop.start_date_full_before
                     prop.end_date_full = prop.end_date_full_before
                 get_skill(prop, logger)
+                ran_casts.add(cast_low)
+                prop._skill_ran_casts = ran_casts
     if os.path.isfile(filename):
         if os.path.getsize(filename):
             return parse_ofs_ctlfile(filename)
