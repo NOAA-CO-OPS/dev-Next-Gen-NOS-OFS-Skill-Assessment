@@ -52,6 +52,7 @@ import numpy as np
 import xarray as xr
 
 from ofs_skill.model_processing.get_fcst_cycle import get_fcst_hours
+from ofs_skill.model_processing.list_of_files import _get_active_cycles
 from ofs_skill.model_processing.model_file_validation import (
     cached_path_for_url,
     scrub_cached_copies,
@@ -1004,9 +1005,12 @@ def fix_adcirc_dataset(
     # We use the run length and number of cycles per day for timestep
     # indexing, so get them from the appropriate function.
     fcst_a_hours, fcstcycles = get_fcst_hours(prop.ofs)
+    _, cycle_span_hrs, _, _ = _get_active_cycles(prop, logger)
 
     # Get the number of timesteps in various pieces of the dataset:
-    fcst_b_hours = 24 / len(fcstcycles)
+    # nowcast_hours is the fixed prefix length inside each raw ADCIRC file,
+    # whereas fcst_b_hours scales with cycle_stride.
+    fcst_b_hours = cycle_span_hrs
     nowcast_hours = 24 / len(fcstcycles)
     if int(fcst_a_hours) != fcst_a_hours:
         logger.warning('ADCIRC temporal subsetting: '
