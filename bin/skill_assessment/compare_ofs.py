@@ -539,7 +539,7 @@ def generate_comparisons(
                         )
                         fig_ts.update_xaxes(
                             title_text='<br>Time (UTC)',
-                            titlefont=dict(
+                            title_font=dict(
                                 family='Open Sans', color='black', size=18
                             ),
                             rangeslider=dict(
@@ -553,7 +553,7 @@ def generate_comparisons(
                         )
                         fig_ts.update_yaxes(
                             title_text=y_title,
-                            titlefont=dict(
+                            title_font=dict(
                                 family='Open Sans', color='black', size=17
                             ),
                             mirror=True,
@@ -578,7 +578,7 @@ def generate_comparisons(
                         )
                         fig_ts.update_yaxes(
                             title_text=f'Error ({unit})' if unit else 'Error',
-                            titlefont=dict(
+                            title_font=dict(
                                 family='Open Sans', color='black', size=17
                             ),
                             mirror=True,
@@ -1037,7 +1037,7 @@ def generate_stat_comparisons(
                         )
                         fig_bar.update_xaxes(
                             title_text='Station ID',
-                            titlefont=dict(
+                            title_font=dict(
                                 family='Open Sans', color='black', size=18
                             ),
                             mirror=True,
@@ -1058,7 +1058,7 @@ def generate_stat_comparisons(
                         )
                         fig_bar.update_yaxes(
                             title_text=stat_display,
-                            titlefont=dict(
+                            title_font=dict(
                                 family='Open Sans', color='black', size=17
                             ),
                             mirror=True,
@@ -1280,7 +1280,7 @@ def generate_stat_comparisons(
                     fig_stat_scat.update_xaxes(
                         title_text=f'{ofs1_name} {stat_display}',
                         range=axis_range,
-                        titlefont=dict(
+                        title_font=dict(
                             family='Open Sans', color='black', size=18
                         ),
                         mirror=True,
@@ -1305,7 +1305,7 @@ def generate_stat_comparisons(
                     fig_stat_scat.update_yaxes(
                         title_text=f'{ofs2_name} {stat_display}',
                         range=axis_range,
-                        titlefont=dict(
+                        title_font=dict(
                             family='Open Sans', color='black', size=18
                         ),
                         mirror=True,
