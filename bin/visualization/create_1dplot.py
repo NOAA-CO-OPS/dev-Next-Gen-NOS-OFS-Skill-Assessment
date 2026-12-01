@@ -94,7 +94,10 @@ from ofs_skill.obs_retrieval import parse_arguments_to_list, utils
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 from ofs_skill.obs_retrieval.utils import get_parallel_config
 from ofs_skill.obs_retrieval.vdatum_resilient import validate_proj_vdatum_grids
-from ofs_skill.skill_assessment.get_skill import get_skill
+from ofs_skill.skill_assessment.get_skill import (
+    _get_cycle_stride_sig,
+    get_skill,
+)
 from ofs_skill.utils import cache_manifest
 from ofs_skill.utils.series_continuation import DEFAULT_CONTINUE_OVERLAP_HOURS
 from ofs_skill.utils.timeseries_coverage import (
@@ -103,7 +106,13 @@ from ofs_skill.utils.timeseries_coverage import (
     parse_run_window,
     remove_stale_artifact,
 )
-from ofs_skill.visualization import create_gui, plotting_scalar, plotting_vector, summary_barplots
+from ofs_skill.visualization import (
+    create_gui,
+    plotting_cycle_horizon,
+    plotting_scalar,
+    plotting_vector,
+    summary_barplots,
+)
 
 # Short ctl/prd name-part -> long variable name. The cache-manifest run
 # signatures are keyed on the long variable name (as written by the ctl/prd
@@ -240,7 +249,9 @@ def combine_files_by_pattern(
     def _wanted(path):
         base = os.path.basename(path).lower()
         # Dynamically exclude the output file and safely check for filetype
-        if ('combined' in base or 'skill_2d' in base or base == output_filename.lower()
+        if ('combined' in base or 'skill_2d' in base
+            or base.startswith(('cycle_rmse_', 'horizon_rmse_'))
+            or base == output_filename.lower()
             or (filetype and filetype not in base)):
             return False
         return casts is None or any(c in base for c in casts)
@@ -477,10 +488,11 @@ def _process_station_plot(i, read_ofs_ctl_file, read_station_ctl_file, prop, var
         logger.error(
             'Could not match station ID %s between control ' 'file in get_node_ofs!', station_id_val
         )
-        return None
+        return (None, None)
 
     now_fores_paired = []
     paired_casts = []
+    forecast_b_full_res = None
     deltat = 0
     for cast in station_prop.whichcasts:
         paired_data = None
@@ -517,6 +529,11 @@ def _process_station_plot(i, read_ofs_ctl_file, read_station_ctl_file, prop, var
             try:
                 serieskey = pd.read_csv(filepath)
                 serieskey['DateTime'] = pd.to_datetime(serieskey['DateTime'])
+                serieskey = (
+                    serieskey.sort_values('DateTime')
+                    .drop_duplicates(subset=['DateTime'], keep='last')
+                )
+                serieskey['filename'] = serieskey['filename'].ffill()
                 # Left merge: the key only supplies hover-text filenames,
                 # so a stale or partial key must not drop data rows.
                 paired_data = pd.merge(paired_data, serieskey, on='DateTime', how='left')
@@ -543,6 +560,8 @@ def _process_station_plot(i, read_ofs_ctl_file, read_station_ctl_file, prop, var
                 station_prop.visuals_1d_station_path,
             )
         if paired_data is not None:
+            if current_cast == 'forecast_b':
+                forecast_b_full_res = paired_data.copy()
             # Subsample time series if using 6-minute resolution
             deltat = (paired_data['DateTime'].iloc[-1] - paired_data['DateTime'].iloc[0]).days
             if station_prop.ofsfiletype == 'stations' and deltat > 185:
@@ -691,9 +710,38 @@ def _process_station_plot(i, read_ofs_ctl_file, read_station_ctl_file, prop, var
                     )
         except Exception as ex:
             logger.info('Fail to create the plot  ' '---  %s ...Continuing to next plot', ex)
-            return None
+            return (None, None)
 
-    return station_id_val
+    fb_enriched = None
+    if (
+        getattr(station_prop, 'cycle_horizon_plots', True)
+        and forecast_b_full_res is not None
+        and any(c.lower() == 'forecast_b' for c in paired_casts)
+    ):
+        try:
+            run_win = parse_run_window(station_prop, logger)
+            station_meta = [
+                station_id_val,
+                read_station_ctl_file[0][obs_row][2],
+                read_station_ctl_file[0][obs_row][1].split('_')[-1],
+                read_station_ctl_file[1][obs_row][2],
+            ]
+            fb_enriched = plotting_cycle_horizon.compute_station_horizon_bins(
+                paired_df=forecast_b_full_res,
+                name_var=var_info[1],
+                station_meta=station_meta,
+                run_window=run_win,
+                logger=logger,
+            )
+        except Exception as ex:
+            logger.warning(
+                'Forecast-horizon binning failed for station %s (%s): %s',
+                station_id_val,
+                var_info[0],
+                ex,
+            )
+
+    return (station_id_val, fb_enriched)
 
 
 def _emit_summary_barplots(prop, var_info, logger):
@@ -768,7 +816,6 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
                 if current_cast == 'forecast_a':
                     pair_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
                 elif current_cast == 'forecast_b':
-                    from ofs_skill.skill_assessment.get_skill import _get_cycle_stride_sig
                     pair_extra['cycle_stride'] = _get_cycle_stride_sig(prop, logger)
                 pair_sig = cache_manifest.run_signature(
                     prop,
@@ -783,8 +830,7 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
                         pair_file)
                     if remove_stale_artifact(
                             pair_file, prop.data_skill_1d_pair_path, logger):
-                        cache_manifest.forget_artifact(
-                            pair_file, prop.data_skill_1d_pair_path, logger)
+                        cache_manifest.forget_artifact(pair_file, prop.data_skill_1d_pair_path, logger)
                         cache_manifest.note_stale('paired')
                         deleted_stale = True
                 elif (
@@ -851,6 +897,7 @@ def create_1dplot_2nd_part(read_ofs_ctl_file, prop, var_info, logger):
     num_stations = len(read_ofs_ctl_file[1])
     use_parallel = parallel_config.get('parallel_plotting', True) and num_stations > 1
 
+    domain_fb_frames = []
     if use_parallel:
         max_workers = min(num_stations, parallel_config.get('plot_workers', 6))
         logger.info('Plotting %d stations in parallel with %d workers', num_stations, max_workers)
@@ -878,22 +925,49 @@ def create_1dplot_2nd_part(read_ofs_ctl_file, prop, var_info, logger):
             for future in as_completed(futures):
                 idx = futures[future]
                 try:
-                    result = future.result()
-                    if result is not None:
-                        logger.info('Completed plot for station %s', result)
+                    station_res, fb_frame = future.result()
+                    if station_res is not None:
+                        logger.info('Completed plot for station %s', station_res)
+                    if fb_frame is not None:
+                        domain_fb_frames.append(fb_frame)
                 except Exception as ex:
                     logger.error('Unhandled exception for station index %d: %s', idx, ex)
     else:
         logger.info('Plotting %d stations sequentially', num_stations)
         for i in range(num_stations):
             try:
-                result = _process_station_plot(
+                station_res, fb_frame = _process_station_plot(
                     i, read_ofs_ctl_file, read_station_ctl_file, prop, var_info, logger
                 )
-                if result is not None:
-                    logger.info('Completed plot for station %s', result)
+                if station_res is not None:
+                    logger.info('Completed plot for station %s', station_res)
+                if fb_frame is not None:
+                    domain_fb_frames.append(fb_frame)
             except Exception as ex:
                 logger.error('Plot failed for station index %d: %s', i, ex)
+
+    if getattr(prop, 'cycle_horizon_plots', True) and domain_fb_frames:
+        try:
+            stride_sig = _get_cycle_stride_sig(prop, logger)
+            collected = plotting_cycle_horizon.collect_variable_horizon_tables(
+                station_horizon_frames=domain_fb_frames,
+                name_var=var_info[1],
+                prop=prop,
+                stride_sig=stride_sig,
+                logger=logger,
+            )
+            if collected is not None:
+                store = getattr(prop, '_horizon_rmse_collected', None)
+                if store is None:
+                    store = {}
+                    prop._horizon_rmse_collected = store
+                store[var_info[1]] = collected
+        except Exception:
+            logger.exception(
+                'Forecast-horizon RMSE table collection failed for %s/%s',
+                prop.ofs,
+                var_info[0],
+            )
 
 
 def _plot_variable(variable, prop, logger):
@@ -1014,6 +1088,11 @@ def create_1dplot(prop, logger):
     # Extra forecast-horizon plots (cycle time-series + CF scorecards) are
     # opt-in via the conf; carried on prop so do_horizon_skill can honor it.
     prop.horizon_extra_plots = conf_settings.get('horizon_extra_plots', 'False').lower() in (
+        'true',
+        '1',
+        'yes',
+    )
+    prop.cycle_horizon_plots = conf_settings.get('cycle_horizon_plots', 'True').lower() in (
         'true',
         '1',
         'yes',
@@ -1472,7 +1551,6 @@ def create_1dplot(prop, logger):
                             prop, 'forecast_hr', None
                         )
                     elif c_low == 'forecast_b':
-                        from ofs_skill.skill_assessment.get_skill import _get_cycle_stride_sig
                         pair_extra['cycle_stride'] = _get_cycle_stride_sig(
                             prop, logger
                         )
@@ -1536,8 +1614,26 @@ def create_1dplot(prop, logger):
         get_skill(prop, logger)
         prop._skill_ran_casts.add(c_low)
 
+    prop._horizon_rmse_collected = {}
     for variable in prop.var_list:
         _plot_variable(variable, prop, logger)
+
+    if getattr(prop, 'cycle_horizon_plots', True) and getattr(
+        prop, '_horizon_rmse_collected', None
+    ):
+        try:
+            stride_sig = _get_cycle_stride_sig(prop, logger)
+            plotting_cycle_horizon.emit_horizon_rmse_scorecards(
+                collected_by_var=prop._horizon_rmse_collected,
+                prop=prop,
+                stride_sig=stride_sig,
+                logger=logger,
+            )
+        except Exception:
+            logger.exception(
+                'Forecast-horizon RMSE scorecard rendering failed for %s',
+                prop.ofs,
+            )
 
     # Aggregate every per-variable skill table for this OFS into a single
     # consolidated file. Runs once here, after all variables and casts have
