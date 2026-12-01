@@ -825,6 +825,7 @@ def _create_station_ctl_file(
             )
             return station_ctl_file_extract(ctl_file_path)
 
+        # Only build variables whose station ctl file is actually missing or stale
         vars_to_build = []
         for candidate_var in var_list:
             cand_short = _VAR_TO_NAME.get(candidate_var)
@@ -852,6 +853,7 @@ def _create_station_ctl_file(
                 currents_bins_csv=getattr(prop, 'currents_bins_csv', None),
                 config_file=config_file,
             )
+            # Record manifest signatures only for the ctl files just built
             for built_var in vars_to_build:
                 built_short = _VAR_TO_NAME.get(built_var)
                 if built_short is None:
