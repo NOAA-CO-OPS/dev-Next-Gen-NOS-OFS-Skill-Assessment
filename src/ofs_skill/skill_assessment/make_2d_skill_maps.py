@@ -23,6 +23,8 @@ import plotly
 import plotly.express as px
 import plotly.io as pio
 
+from ofs_skill.utils import plot_units
+
 
 def get_stat_name(stat: str) -> str:
     """
@@ -159,9 +161,13 @@ def make_2d_skill_maps(
     datestrend = datestrend[4:6] + '/' + datestrend[6:] + '/' + datestrend[0:4]
     datestrbeg = (prop1.start_date_full).split('-')[0]
     datestrbeg = datestrbeg[4:6] + '/' + datestrbeg[6:] + '/' + datestrbeg[0:4]
+    # Frequency statistics are percentages; every other mapped statistic
+    # carries the variable's own unit.
+    stat_unit = (' (%)' if maptype in ('cf', 'pof', 'nof')
+                 else plot_units.unit_suffix(variable, logger=logger))
     plottitle = prop1.ofs.upper() + ' ' + cast + ' ' + 'SST ' +\
-        '[' + str(sat_source) + '] ' + get_stat_name(maptype) + ', ' +\
-        datestrbeg + ' - ' + datestrend
+        '[' + str(sat_source) + '] ' + get_stat_name(maptype) + stat_unit +\
+        ', ' + datestrbeg + ' - ' + datestrend
     # Make custom colormap if doing diff/error plot
     colorscale: Any
     if 'diff' in maptype:
@@ -181,7 +187,7 @@ def make_2d_skill_maps(
         ]
         range_color = [-9, 9]
         tickvals = [-9, -6, -3, 0, 3, 6, 9]
-        cbartitle = 'Error (\u00b0C)'
+        cbartitle = plot_units.with_unit('Error', variable, logger=logger)
     elif maptype == 'cf':
         colorscale = [
         [0, '#e35336'],  # dark red
@@ -216,7 +222,7 @@ def make_2d_skill_maps(
         colorscale = 'deep'
         range_color = [0, errorrange*2]
         tickvals = np.arange(range_color[0], range_color[1]+1)
-        cbartitle = 'RMSE (\u00b0C)'
+        cbartitle = plot_units.with_unit('RMSE', variable, logger=logger)
     elif maptype == 'mod' or maptype == 'obs':
         colorscale = 'deep'
         min_val = 10*(np.floor(np.nanmin(df[get_stat_name(maptype)])/10))
@@ -235,12 +241,17 @@ def make_2d_skill_maps(
             min_val, max_val = data_min, data_max
         range_color = [min_val, max_val]
         tickvals = np.arange(range_color[0], range_color[1]+2, 2)
-        cbartitle = get_stat_name(maptype) + ' (\u00b0C)'
+        cbartitle = plot_units.with_unit(get_stat_name(maptype), variable,
+                                         logger=logger)
     else:
         logger.error('Incorrect map type in make_2d_skill_maps! Abort')
         sys.exit(-1)
 
     pio.renderers.default = 'browser'
+    # Bind the figure and its PNG export to one size so the camera button
+    # cannot hand back a letterboxed download (issue #119).
+    map_height = 700
+    map_width = 1000
     fig = px.scatter_mapbox(df.dropna(), lat='Y', lon='X',
                      color=get_stat_name(maptype),  # which column to use to set the color of markers
                      mapbox_style='carto-positron',
@@ -249,13 +260,18 @@ def make_2d_skill_maps(
                                  get_stat_name(maptype): ':.2f',
                                  'Date': False
                                  },
+                     # Display name for the statistic column, so the
+                     # hover row carries the same unit as the colorbar
+                     # without renaming the dataframe column (which is
+                     # also the color and animation_group key).
+                     labels={get_stat_name(maptype): cbartitle},
                      zoom=6,
                      title=plottitle,
                      color_continuous_scale=colorscale,
                      animation_group=get_stat_name(maptype),
                      animation_frame='Date',
-                     height=700,
-                     width=1000,
+                     height=map_height,
+                     width=map_width,
                      range_color=range_color
                      )
     sliders = [dict(font={'size': 20})]
@@ -283,4 +299,15 @@ def make_2d_skill_maps(
                             + (prop1.start_date_full).split('-')[0] + '-' +
                             (prop1.end_date_full).split('-')[0] + '.html'))
 
-    plotly.offline.plot(fig, filename=savepath, auto_open=False)
+    # Issue #119: without an explicit export name the camera button saves
+    # newplot.png. Name it after the HTML file so downloads are traceable.
+    fig_config = {
+        'toImageButtonOptions': {
+            'format': 'png',
+            'filename': os.path.splitext(os.path.basename(savepath))[0],
+            'height': map_height,
+            'width': map_width,
+            'scale': 1,
+        },
+    }
+    plotly.offline.plot(fig, filename=savepath, auto_open=False, config=fig_config)

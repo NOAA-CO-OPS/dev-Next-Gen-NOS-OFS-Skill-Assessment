@@ -119,6 +119,7 @@ from ofs_skill.obs_retrieval.retrieve_t_and_c_station import (
 from ofs_skill.obs_retrieval.retrieve_usgs_station import retrieve_usgs_station
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 from ofs_skill.obs_retrieval.utils import get_parallel_config
+from ofs_skill.obs_retrieval.vdatum_resilient import validate_proj_vdatum_grids
 from ofs_skill.obs_retrieval.write_obs_ctlfile import write_obs_ctlfile
 from ofs_skill.utils import cache_manifest
 from ofs_skill.utils.file_headers import series_header
@@ -805,8 +806,8 @@ def _fetch_and_format_station(
 
 
 def _create_station_ctl_file(
-    ctl_file_path, prop, datum, start_date, end_date, path, ofs,
-    stationowner, var_list, logger, config_file=None,
+    ctl_file_path, prop, datum, start_date, end_date, start_date_full,
+    end_date_full, path, ofs, stationowner, var_list, logger, config_file=None,
 ):
     """Build the station ctl files and return the parsed result for
     ``ctl_file_path``.
@@ -832,7 +833,7 @@ def _create_station_ctl_file(
                 'This might take a couple of minutes'
             )
             write_obs_ctlfile(
-                start_date, end_date, datum, path, ofs,
+                start_date, end_date, start_date_full, end_date_full, datum, path, ofs,
                 stationowner, var_list, logger,
                 currents_bins_csv=getattr(
                     prop, 'currents_bins_csv', None),
@@ -956,8 +957,9 @@ def _process_variable_obs(
                     control_files_path)
     else:
         read_station_ctl_file = _create_station_ctl_file(
-            ctl_file_path, prop, datum, start_date, end_date, path, ofs,
-            stationowner, var_list, logger, config_file=config_file,
+            ctl_file_path, prop, datum, start_date, end_date, start_date_full,
+            end_date_full, path, ofs, stationowner, var_list, logger,
+            config_file=config_file,
         )
         # Record the signature for every station ctl the build produced, so
         # sibling variables reuse them and a same-parameter rerun stays fast.
@@ -1207,6 +1209,12 @@ def get_station_observations(prop, logger, continuation=None):
                  datum,
                  var_list)
     parameter_validation(argu_list, datum_list, logger)
+
+    # PROJ vertical-datum grid preflight (issues #127, #216, #295). This
+    # pipeline converts every NAVD88 gauge into the requested datum, so a
+    # host that cannot build a PROJ pipeline writes a control file that
+    # is silently missing those stations. Fail here instead.
+    validate_proj_vdatum_grids(prop, logger)
 
     control_files_path = \
         os.path.join(path, dir_params['control_files_dir'])
