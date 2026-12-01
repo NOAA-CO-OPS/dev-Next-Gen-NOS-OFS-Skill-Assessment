@@ -93,25 +93,19 @@ def emit_stale_summary(ofs, logger) -> None:
 
 
 def _normalize(value):
-    """Canonicalize a signature value for order-insensitive comparison.
-
-    Lists/tuples/sets (and comma- or space-separated strings) of station
-    owners or variables must compare equal regardless of order or case, so
-    they are lowercased and sorted. Plain scalars are stringified so
-    ``'MLLW'`` and ``MLLW`` compare consistently across the JSON round-trip.
-    """
+    """Canonicalize a signature value for order- and case-insensitive comparison."""
     if value is None:
         return None
+    if isinstance(value, bool):
+        return str(value).lower()
     if isinstance(value, list | tuple | set):
-        return sorted(str(v).strip().lower() for v in value if str(v).strip())
+        items = sorted(str(v).strip().lower() for v in value if str(v).strip())
+        return items[0] if len(items) == 1 else items
     text = str(value).strip()
-    # A multi-token owner/variable string (e.g. ``'co-ops,ndbc'`` or
-    # ``'co-ops ndbc'``) must not depend on token order. A single token
-    # (a datum, date, ofs) is returned as-is.
-    tokens = [t for t in text.replace(',', ' ').split() if t]
+    tokens = [t.lower() for t in text.replace(',', ' ').split() if t]
     if len(tokens) > 1:
-        return sorted(t.lower() for t in tokens)
-    return text
+        return sorted(tokens)
+    return tokens[0] if tokens else ''
 
 def _normalize_date(value):
     """Canonicalize date strings to ISO format for consistent signature matching.
@@ -397,13 +391,25 @@ def ensure_fresh(artifact_path, signature, base_dir, kind, logger=None,
                 'Leaving stale file on disk.', artifact_path)
         return True
 
-    # Normal Operation: Regenerate via safe deletion
     if logger is not None:
-        logger.warning(
-            '%s was built for different run parameters than the current '
-            'run and is likely left over from an earlier run. Deleting it '
-            'so it is regenerated.', artifact_path)
-        logger.info('Signature: %s', signature)
+        directory = os.path.dirname(artifact_path) or '.'
+        recorded = _load_index(directory).get('entries', {}).get(
+            os.path.basename(artifact_path)
+        )
+        if recorded is None:
+            logger.warning(
+                '%s has no cache-manifest entry (pre-manifest or interrupted '
+                'run). Deleting it once so it is regenerated and recorded.',
+                artifact_path,
+            )
+        else:
+            logger.warning(
+                '%s was built for different run parameters than the current '
+                'run. Deleting it so it is regenerated.',
+                artifact_path,
+            )
+            logger.info('Recorded signature: %s | Current signature: %s',
+                        recorded, signature)
     if remove_stale_artifact(artifact_path, base_dir, logger):
         forget_artifact(artifact_path, base_dir, logger)
         note_stale(kind)

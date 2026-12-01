@@ -242,14 +242,23 @@ static_plots=False
 # .png 2D maps.
 make_plotly_2d_maps=False
 
-# Size of the chunking batches used in get_node_ofs.py to process
-# large numbers of netCDF datasets without exhausting system memory. The value
-# represents the number of files processed per chunk (e.g., 120 files
-# at 4 forecast cycles/day roughly equals 30 days). This is mostly
-# applicable to runs spanning >2 months. The defualt value (120 files)
-# represents the tested optimal chunk size that minimizes wall time.
-# However, your mileage may vary, as everyone's computing set-up is different.
-file_chunk_size=120
+# Stride for selecting model run cycles in list_of_files.py (forecast_b only).
+# 1   = use every cycle (default, e.g. 00z, 06z, 12z, 18z for CBOFS -> 6h each)
+# 2   = use every other cycle (e.g. 00z, 12z -> 12h each)
+# 4   = use one cycle per day (e.g. 00z -> 24h each)
+# max = use full forecast horizon per cycle (e.g. 00z every 2 days -> 48h for CBOFS)
+cycle_stride=max
+
+# Length of the chunking batches (in days) used in get_node_ofs.py to process
+# large numbers of netCDF datasets without exhausting system memory. The pipeline
+# dynamically converts this day span into the appropriate number of files per chunk
+# based on the OFS model, file type, and cycle_stride (capped internally at 240
+# files per chunk for high-frequency field outputs). This is mostly applicable to
+# runs spanning >2 months -- daily runs will not be affected.
+# The default value (30 days) represents the tested optimal chunk window that
+# minimizes wall time. However, your mileage may vary, as everyone's computing
+# set-up is different.
+chunk_days = 30
 
 # NODD S3 bucket usage for model files. Three modes:
 #   True  = prefer local model files; read from the NODD S3 bucket only

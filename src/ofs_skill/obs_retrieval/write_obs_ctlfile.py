@@ -1186,17 +1186,19 @@ def _process_variable(
                     ctl_file.extend(result)
 
     try:
-        if ctl_file:
-            with open(
-                r'' + f'{control_files_path}/{ofs}_{name_var}_station.ctl',
-                'w',
-                encoding='utf-8',
-            ) as output:
+        ctl_out_path = f'{control_files_path}/{ofs}_{name_var}_station.ctl'
+        with open(ctl_out_path, 'w', encoding='utf-8') as output:
+            # Keep 0-station ctl files at 0 bytes (matching write_ofs_ctlfile)
+            # so os.path.isfile() succeeds on reruns without re-running inventory.
+            if ctl_file:
                 output.write(OBS_CTL_HEADER)
                 for i in ctl_file:
                     output.write(str(i))
+                logger.info('%s_%s_station.ctl created successfully!', ofs, name_var)
+            else:
                 logger.info(
-                    '%s_%s_station.ctl created successfully!', ofs, name_var
+                    'No %s stations found for %s; wrote empty %s_%s_station.ctl.',
+                    variable, ofs, ofs, name_var,
                 )
     except Exception as ex:
         logger.error(

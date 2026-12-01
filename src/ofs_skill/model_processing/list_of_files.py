@@ -306,6 +306,49 @@ def check_s3_for_file(file, logger):
             logger.error(f'S3 error {e.response["Error"]["Code"]}: {e}')
             return False
 
+
+def _get_active_cycles(prop: Any, logger: Logger) -> tuple[list[str], int, int, int]:
+    """Return (active_cycle_strs, cycle_span_hours, day_stride, fcstlength)."""
+    fcstlength, fcstcycles = get_fcst_hours(prop.ofs)
+    day_stride = 1
+
+    # Striding only applies to forecast_b (never nowcast, hindcast, or forecast_a)
+    if prop.whichcast != 'forecast_b':
+        cycle_strs = [f'{item:02}' for item in fcstcycles]
+        return cycle_strs, int(24 / len(cycle_strs)), day_stride, fcstlength
+
+    _conf = getattr(prop, 'config_file', None)
+    try:
+        conf_settings = utils.Utils(_conf).read_config_section('settings', logger)
+        raw_stride = str(conf_settings.get('cycle_stride', '1')).strip().lower()
+    except Exception:
+        raw_stride = '1'
+
+    if raw_stride == 'max':
+        fcstcycles = fcstcycles[:1]  # First cycle of the day only (e.g. 00z or 03z)
+        cycle_span_hrs = fcstlength
+        day_stride = max(1, fcstlength // 24)
+        logger.info(
+            'Applying cycle_stride=max for %s: using cycle %02dz every %d day(s) (%dh horizon)',
+            prop.ofs, fcstcycles[0], day_stride, cycle_span_hrs,
+        )
+    else:
+        try:
+            stride = max(1, int(raw_stride))
+        except ValueError:
+            stride = 1
+        if stride > 1 and len(fcstcycles) > 1:
+            fcstcycles = fcstcycles[::stride]
+            logger.info(
+                'Applying cycle_stride=%d for %s: using cycles %s',
+                stride, prop.ofs, [f'{c:02}z' for c in fcstcycles],
+            )
+        cycle_span_hrs = min(fcstlength, int(24 / len(fcstcycles)))
+
+    cycle_strs = [f'{item:02}' for item in fcstcycles]
+    return cycle_strs, cycle_span_hrs, day_stride, fcstlength
+
+
 def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[str]:
     """
     Construct expected file names for a directory when files are not available locally.
@@ -387,9 +430,7 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
         logger.error(f'Unable to extract date from path: {dir_path}')
         return files
 
-    fcstlength, fcstcycles = get_fcst_hours(prop.ofs)
-    # Forecast cycles from int to str
-    fcstcycles = [f'{item:02}' for item in fcstcycles]
+    fcstcycles, cycle_span_hrs, day_stride, fcstlength = _get_active_cycles(prop, logger)
 
     # Switch fcstcycles if using forecast_a
     if prop.whichcast == 'forecast_a':
@@ -436,8 +477,11 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
     else:
         d_t = 3
 
+    range_start = datetime.strptime(prop.startdate[:8], '%Y%m%d')
 
     for date_obj in date_objs:
+        if day_stride > 1 and (date_obj - range_start).days % day_stride != 0:
+            continue
         day_date_str = date_obj.strftime('%Y%m%d')
 
         if prop.ofsfiletype == 'stations':
@@ -506,12 +550,9 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
                     cast_prefix = 'f'
                     hrstrings = [str(h).zfill(3) for h in range(d_t, fcstlength + 1, d_t)]
                 elif prop.whichcast == 'forecast_b':
-                    # Forecast_b uses f001-f006 (or f001-f024 for WCOFS)
+                    # Forecast_b uses f001-f{cycle_span_hrs} based on cycle_stride
                     cast_prefix = 'f'
-                    if prop.ofs == 'wcofs':
-                        max_hours = 24
-                    else:
-                        max_hours = 6
+                    max_hours = cycle_span_hrs
                     hrstrings = [str(h).zfill(3) for h in range(d_t, max_hours + 1, d_t)]
                 else:
                     cast_prefix = 'n'
@@ -738,6 +779,9 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
     if prop.ofs == 'loofs2' and prop.whichcast == 'hindcast':
         use_s3_fallback = False
         force_nodd_streaming = False
+
+    active_cycles, cycle_span_hrs, day_stride, _ = _get_active_cycles(prop, logger)
+    range_start_dt = datetime.strptime(prop.startdate[:-2], '%Y%m%d')
 
     list_files = []
     try:
@@ -1139,6 +1183,17 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                 # Old file format:
                 # nos.cbofs.fields.f001.20240901.t00z.nc
 
+                # Skip off-stride STOFS directories when day_stride > 1
+                if (day_stride > 1
+                        and prop.ofs in ('stofs_3d_atl', 'stofs_3d_pac', 'stofs_2d_glo')):
+                    dir_name = Path(dir_list[i_index]).name
+                    if '.' in dir_name:
+                        _, date_part = dir_name.rsplit('.', 1)
+                        if len(date_part) == 8 and date_part.isdigit():
+                            dir_dt = datetime.strptime(date_part, '%Y%m%d')
+                            if (dir_dt - range_start_dt).days % day_stride != 0:
+                                continue
+
                 try:
                     all_files = listdir(dir_list[i_index])
                 except OSError as e:
@@ -1163,37 +1218,28 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                                 if 'f0' in af_name:
                                     checkstr = (spltstr[-4][-3:] + spltstr[-2][1:3]
                                                 + spltstr[-3][-2:])
+                                    file_dt = datetime.strptime(spltstr[-3], '%Y%m%d')
                                     if (checkstr not in hr_cyc_day
-                                        and (datetime.strptime(spltstr[-3], '%Y%m%d') >=
-                                             datetime.strptime
-                                             (prop.startdate[:-2], '%Y%m%d') -
-                                             timedelta(days=ndays))
-                                        and (datetime.strptime(spltstr[-3], '%Y%m%d') <=
-                                             datetime.strptime
-                                             (prop.enddate[:-2], '%Y%m%d'))
+                                        and checkstr[-4:-2] in active_cycles
+                                        and (file_dt - range_start_dt).days % day_stride == 0
+                                        and (file_dt >= range_start_dt - timedelta(days=ndays))
+                                        and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
                                         and checkstr[0:3] != '000'
+                                        and int(checkstr[0:3]) >= 1
+                                        and int(checkstr[0:3]) <= cycle_span_hrs
                                         ):
-                                        if (prop.ofs == 'wcofs'
-                                            and int(checkstr[0:3]) >= 1
-                                            and int(checkstr[0:3]) < 25):
-                                            hr_cyc_day.append(checkstr)
-                                            files.append(af_name)
-                                        elif (int(checkstr[0:3]) >= 1
-                                              and int(checkstr[0:3]) < 7):
-                                            hr_cyc_day.append(checkstr)
-                                            files.append(af_name)
+                                        hr_cyc_day.append(checkstr)
+                                        files.append(af_name)
                             elif ('stations.f' in af_name and
                                   prop.ofsfiletype == 'stations'):
                                 checkstr = ('999' + spltstr[-2][1:3]
                                             + spltstr[-3][-2:])
+                                file_dt = datetime.strptime(spltstr[-3], '%Y%m%d')
                                 if (checkstr not in hr_cyc_day
-                                    and (datetime.strptime(spltstr[-3], '%Y%m%d') >=
-                                         datetime.strptime
-                                         (prop.startdate[:-2], '%Y%m%d') -
-                                         timedelta(days=ndays))
-                                    and (datetime.strptime(spltstr[-3], '%Y%m%d') <=
-                                         datetime.strptime
-                                         (prop.enddate[:-2], '%Y%m%d'))
+                                    and checkstr[-4:-2] in active_cycles
+                                    and (file_dt - range_start_dt).days % day_stride == 0
+                                    and (file_dt >= range_start_dt - timedelta(days=ndays))
+                                    and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
                                     ):
                                     hr_cyc_day.append(checkstr)
                                     files.append(af_name)
@@ -1203,37 +1249,28 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                                 if 'f0' in af_name:
                                     checkstr = (spltstr[-2][-3:] + spltstr[-5][1:3]
                                                 + spltstr[-4][-2:])
+                                    file_dt = datetime.strptime(spltstr[-4], '%Y%m%d')
                                     if (checkstr not in hr_cyc_day
-                                        and (datetime.strptime(spltstr[-4], '%Y%m%d') >=
-                                             datetime.strptime
-                                             (prop.startdate[:-2], '%Y%m%d') -
-                                             timedelta(days=ndays))
-                                        and (datetime.strptime(spltstr[-4], '%Y%m%d') <=
-                                             datetime.strptime
-                                             (prop.enddate[:-2], '%Y%m%d'))
+                                        and checkstr[-4:-2] in active_cycles
+                                        and (file_dt - range_start_dt).days % day_stride == 0
+                                        and (file_dt >= range_start_dt - timedelta(days=ndays))
+                                        and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
                                         and checkstr[0:3] != '000'
+                                        and int(checkstr[0:3]) >= 1
+                                        and int(checkstr[0:3]) <= cycle_span_hrs
                                         ):
-                                        if (prop.ofs == 'wcofs'
-                                            and int(checkstr[0:3]) >= 1
-                                            and int(checkstr[0:3]) < 25):
-                                            hr_cyc_day.append(checkstr)
-                                            files.append(af_name)
-                                        elif (int(checkstr[0:3]) >= 1
-                                              and int(checkstr[0:3]) < 7):
-                                            hr_cyc_day.append(checkstr)
-                                            files.append(af_name)
+                                        hr_cyc_day.append(checkstr)
+                                        files.append(af_name)
                             elif ('stations.f' in af_name and
                                   prop.ofsfiletype == 'stations'):
                                 checkstr = ('999' + spltstr[-5][1:3]
                                             + spltstr[-4][-2:])
+                                file_dt = datetime.strptime(spltstr[-4], '%Y%m%d')
                                 if (checkstr not in hr_cyc_day
-                                    and (datetime.strptime(spltstr[-4], '%Y%m%d') >=
-                                         datetime.strptime
-                                         (prop.startdate[:-2], '%Y%m%d') -
-                                         timedelta(days=ndays))
-                                    and (datetime.strptime(spltstr[-4], '%Y%m%d') <=
-                                         datetime.strptime
-                                         (prop.enddate[:-2], '%Y%m%d'))
+                                    and checkstr[-4:-2] in active_cycles
+                                    and (file_dt - range_start_dt).days % day_stride == 0
+                                    and (file_dt >= range_start_dt - timedelta(days=ndays))
+                                    and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
                                     and checkstr[0:3] != '000'
                                     ):
                                     hr_cyc_day.append(checkstr)
@@ -1267,19 +1304,23 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                                 # STOFS-2D-Global files each contain the full timeseries,
                                 # so we filter only on:
                                 # (1) station vs fields;
-                                # (2) netcdf format.
+                                # (2) netcdf format;
+                                # (3) active model cycle (from cycle_stride).
                                 # Example names: stofs_2d_glo.t00z.fields.cwl.nc, stofs_2d_glo.t00z.points.cwl.nc
                                 # For sorting, we need just the model cycle (only one file per time series;
                                 # only one day per directory).
                                 # But to work with the sorting method used for other OFS,
                                 # we have to construct a string that looks like the other checkstrs.
                                 if af_name.endswith('.nc'):
+                                    cyc = af_name.split('.')[1][1:3]
+                                    if cyc not in active_cycles:
+                                        continue
                                     if (prop.ofsfiletype == 'fields') and ('fields' in af_name):
                                         files.append(af_name)
-                                        hr_cyc_day.append('000' + af_name.split('.')[1][1:3] + '00')
+                                        hr_cyc_day.append('000' + cyc + '00')
                                     elif (prop.ofsfiletype == 'stations') and ('points' in af_name):
                                         files.append(af_name)
-                                        hr_cyc_day.append('000' + af_name.split('.')[1][1:3] + '00')
+                                        hr_cyc_day.append('000' + cyc + '00')
                     except (IndexError, ValueError, TypeError) as e:
                         skipped_files.append(af_name)
                         logger.debug(

@@ -338,6 +338,9 @@ def ofs_ctlfile_read(prop, name_var, logger):
     # (issue: stale cache reuse across runs). The build path in
     # write_ofs_ctlfile keys the manifest on the long variable name.
     else:
+        if prop.start_date_full.find('T') == -1:
+            prop.start_date_full = prop.start_date_full_before
+            prop.end_date_full = prop.end_date_full_before
         ctl_variable = _NAME_TO_VARIABLE.get(name_var, name_var)
         ctl_sig = cache_manifest.run_signature(prop, variable=ctl_variable)
         if not cache_manifest.artifact_is_fresh(filename, ctl_sig):
@@ -774,10 +777,17 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
             # different datum/station-owner/bins parameters. The manifest
             # catches that; delete and regenerate on a signature mismatch.
             elif os.path.isfile(pair_file):
+                pair_extra = {'whichcast': current_cast}
+                if current_cast == 'forecast_a':
+                    pair_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
+                elif current_cast == 'forecast_b':
+                    from ofs_skill.skill_assessment.get_skill import _get_cycle_stride_sig
+                    pair_extra['cycle_stride'] = _get_cycle_stride_sig(prop, logger)
                 pair_sig = cache_manifest.run_signature(
                     prop,
                     variable=_NAME_TO_VARIABLE.get(var_info[1], var_info[1]),
-                    extra={'whichcast': current_cast})
+                    extra=pair_extra,
+                )
                 if not cache_manifest.artifact_is_fresh(pair_file, pair_sig):
                     logger.warning(
                         'Paired dataset %s was built for different run '
@@ -786,7 +796,8 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
                         pair_file)
                     if remove_stale_artifact(
                             pair_file, prop.data_skill_1d_pair_path, logger):
-                        cache_manifest.forget_artifact(pair_file, prop.data_skill_1d_pair_path, logger)
+                        cache_manifest.forget_artifact(
+                            pair_file, prop.data_skill_1d_pair_path, logger)
                         cache_manifest.note_stale('paired')
             if not os.path.isfile(pair_file):
                 ran_casts = getattr(prop, '_skill_ran_casts', set())
@@ -1455,6 +1466,11 @@ def create_1dplot(prop, logger):
                     if c_low == 'forecast_a':
                         pair_extra['forecast_hr'] = getattr(
                             prop, 'forecast_hr', None
+                        )
+                    elif c_low == 'forecast_b':
+                        from ofs_skill.skill_assessment.get_skill import _get_cycle_stride_sig
+                        pair_extra['cycle_stride'] = _get_cycle_stride_sig(
+                            prop, logger
                         )
                     pair_sig = cache_manifest.run_signature(
                         prop, variable=variable, extra=pair_extra

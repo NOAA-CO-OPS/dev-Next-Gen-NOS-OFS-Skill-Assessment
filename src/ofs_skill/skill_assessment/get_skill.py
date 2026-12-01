@@ -438,6 +438,32 @@ _NAME_TO_VARIABLE = {
 }
 
 
+def _get_cycle_stride_sig(prop, logger, refresh=False) -> str:
+    """Return canonical cycle_stride ('1', '2', ..., or 'max') for manifest keys."""
+    if not refresh:
+        cached = getattr(prop, '_cycle_stride_sig', None)
+        if cached is not None:
+            return cached
+    _conf = getattr(prop, 'config_file', None)
+    try:
+        conf_settings = utils.Utils(_conf).read_config_section('settings', logger)
+        raw_stride = str(conf_settings.get('cycle_stride', '1')).strip().lower()
+    except Exception:
+        raw_stride = '1'
+    if raw_stride == 'max':
+        sig = 'max'
+    else:
+        try:
+            sig = str(max(1, int(raw_stride)))
+        except ValueError:
+            sig = '1'
+    try:
+        prop._cycle_stride_sig = sig
+    except Exception:
+        pass
+    return sig
+
+
 def _cache_key(prop):
     """Fields that uniquely determine the model dataset loaded by get_node_ofs.
 
@@ -451,6 +477,11 @@ def _cache_key(prop):
         getattr(prop, 'start_date_full', None),
         getattr(prop, 'end_date_full', None),
         getattr(prop, 'ofsfiletype', None),
+        (
+            _get_cycle_stride_sig(prop, logging.getLogger(__name__))
+            if getattr(prop, 'whichcast', None) == 'forecast_b'
+            else None
+        ),
     )
 
 
@@ -837,15 +868,11 @@ def _fresh_pair_int_path(prop, name_var, station_id, node, logger):
     int_path = _pair_int_path(prop, name_var, station_id, node)
     if not os.path.isfile(int_path):
         return None
-    run_window = parse_run_window(prop, logger)
-    if run_window is None:
-        return None
-    if not covers_run_window(
-            int_path, run_window[0], run_window[1], logger=logger):
-        return None
     int_extra = {'whichcast': getattr(prop, 'whichcast', None)}
     if getattr(prop, 'whichcast', None) == 'forecast_a':
         int_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
+    elif getattr(prop, 'whichcast', None) == 'forecast_b':
+        int_extra['cycle_stride'] = _get_cycle_stride_sig(prop, logger)
     pair_sig = cache_manifest.run_signature(
         prop,
         variable=_NAME_TO_VARIABLE.get(name_var, name_var),
@@ -1025,6 +1052,8 @@ def _process_station_pair(i, read_station_ctl_file, read_ofs_ctl_file,
             int_extra = {'whichcast': getattr(prop, 'whichcast', None)}
             if getattr(prop, 'whichcast', None) == 'forecast_a':
                 int_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
+            elif getattr(prop, 'whichcast', None) == 'forecast_b':
+                int_extra['cycle_stride'] = _get_cycle_stride_sig(prop, logger)
             # Stamp the run signature on the paired file so a same-parameter
             # rerun reuses it and a changed-parameter run treats it as stale.
             # Keyed on the long variable name to match the .prd/.obs writers.
@@ -1185,6 +1214,9 @@ def skill(read_station_ctl_file, read_ofs_ctl_file, prop, name_var, logger):
         for pairing_stage in PAIRING_STAGES:
             ledger.mark_stage_run(pairing_stage)
 
+    if getattr(prop, 'whichcast', None) == 'forecast_b':
+        _get_cycle_stride_sig(prop, logger)
+
     # O(1) station ID -> obs-row lookup, computed once and shared with workers
     station_id_to_idx = {
         row[0]: idx for idx, row in enumerate(read_station_ctl_file[0])
@@ -1334,16 +1366,20 @@ def _ensure_obs_files(read_station_ctl_file, p, name_var, logger_):
                 if verdict == COVERS:
                     logger_.info('%s found', obs_path)
                 elif not continue_run:
+                    # artifact_is_fresh(obs_path, obs_sig) already proved this
+                    # exact .obs file was fetched for this exact start_date_full
+                    # and end_date_full. Any missing span at the start or end
+                    # is a real provider/sensor data gap, not a leftover file
+                    # from a shorter run window.
                     logger_.info(
                         '%s found (provider data partially covers window; '
                         'manifest signature matches)',
                         obs_path,
                     )
                 elif created_this_run(obs_path):
-                    # A file this process fetched is not "left over from
-                    # an earlier run" no matter what it covers: the
-                    # provider has no more data, and re-deleting it would
-                    # only re-fetch the identical series.
+                    # Under --Continue_Run, window keys were ignored in the
+                    # manifest check above, so only skip deletion if this
+                    # process already fetched the file itself.
                     logger_.info('%s found (fetched this run)', obs_path)
                 else:
                     logger_.warning(
@@ -1580,6 +1616,8 @@ def _ensure_prd_files(read_ofs_ctl_file, p, name_var, logger_,
     prd_extra = {'whichcast': p.whichcast}
     if p.whichcast == 'forecast_a':
         prd_extra['forecast_hr'] = p.forecast_hr
+    elif p.whichcast == 'forecast_b':
+        prd_extra['cycle_stride'] = _get_cycle_stride_sig(p, logger_)
     prd_sig = cache_manifest.run_signature(
         p, variable=(variable if variable is not None
                      else _NAME_TO_VARIABLE.get(name_var, name_var)),
@@ -1682,6 +1720,8 @@ def get_skill(prop, logger):
             prop.path, utils.Utils(_conf).get_config_file())
 
     logger.info('--- Starting skill assessment process ---')
+    if getattr(prop, 'whichcast', None) == 'forecast_b':
+        _get_cycle_stride_sig(prop, logger, refresh=True)
 
     dir_params = utils.Utils(_conf).read_config_section('directories', logger)
     prop.datum_list = (utils.Utils(_conf).read_config_section('datums', logger)\
@@ -2018,6 +2058,8 @@ def get_skill(prop, logger):
             prd_extra = {'whichcast': p.whichcast}
             if p.whichcast == 'forecast_a':
                 prd_extra['forecast_hr'] = p.forecast_hr
+            elif p.whichcast == 'forecast_b':
+                prd_extra['cycle_stride'] = _get_cycle_stride_sig(p, logger)
             prd_sig = cache_manifest.run_signature(
                 p, variable=var_name, extra=prd_extra
             )
