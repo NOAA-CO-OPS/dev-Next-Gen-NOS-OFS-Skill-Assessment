@@ -39,17 +39,29 @@ from ofs_skill.obs_retrieval import t_and_c_properties, utils
 # ---------------------------------------------------------------------------
 # Module-level HTTP session with connection pooling (Task 2)
 # ---------------------------------------------------------------------------
+_COOPS_APPLICATION = 'NOS.COOPS.OFS.SKILL'
+_COOPS_USER_AGENT = (
+    f'{_COOPS_APPLICATION}/1.0 (NOAA/NOS; python-requests/{requests.__version__})'
+)
 _session = None  # pylint: disable=invalid-name
+_session_lock = threading.Lock()
 
 
 def _get_session():
     """Lazily create and return a shared requests.Session with connection pooling."""
     global _session  # pylint: disable=invalid-name,global-statement
     if _session is None:
-        _session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
-        _session.mount('https://', adapter)
-        _session.mount('http://', adapter)
+        with _session_lock:
+            if _session is None:
+                sess = requests.Session()
+                sess.headers.update({
+                    'User-Agent': _COOPS_USER_AGENT,
+                    'Accept': 'application/json',
+                })
+                adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+                sess.mount('https://', adapter)
+                sess.mount('http://', adapter)
+                _session = sess
     return _session
 
 
@@ -158,6 +170,12 @@ _station_deployment_cache: dict[str, dict | None] = {}
 _bin_depth_change_cache: dict[str, bool] = {}
 _bin_depth_change_cache_lock = threading.Lock()
 
+# Cache the MDAPI tide-predictions station catalog (stations.json?type=tidepredictions)
+# keyed by mdapi_url so fallback searches across multiple gauges do not re-download
+# the full catalog on every station.
+_tidal_stations_catalog_cache: dict[str, list[dict]] = {}
+_tidal_stations_catalog_lock = threading.Lock()
+
 # Canonical ADCP mounting symbols. Single source of truth — every
 # emitter, parser, label formatter, and run counter funnels through
 # this set so a future MDAPI vocabulary addition can be supported by
@@ -193,6 +211,9 @@ def reset_run_counters() -> None:
 
     with _bin_depth_change_cache_lock:
         _bin_depth_change_cache.clear()
+
+    with _tidal_stations_catalog_lock:
+        _tidal_stations_catalog_cache.clear()
 
 
 def canonicalize_mounting_symbol(value: Any) -> str:
@@ -278,22 +299,19 @@ def get_station_depth(station_id, mdapi_url, logger):
         return _depth_cache[station_id]
 
     url = f'{mdapi_url}/webapi/stations/{station_id}/bins.json?units=metric'
-    try:
-        response = _rate_limited_get(url, timeout=120)
-        response.raise_for_status()
-        depth_data = response.json()
-        logger.info(
-            'CO-OPS depth retrieval complete for station %s.', station_id)
-    except requests.exceptions.RequestException as ex:
+    depth_data = _get_with_retry(url, str(station_id), 'bins-metadata', logger)
+    if depth_data is None or not isinstance(depth_data, dict):
         logger.error(
-            'CO-OPS depth metadata retrieval failed for station %s: %s',
-            station_id, ex)
-        # Don't pin a None failure — a transient 5xx on the bins
+            'CO-OPS depth metadata retrieval failed for station %s.',
+            station_id)
+        # Don't pin a None failure — a transient 5xx/403 on the bins
         # endpoint must not silently downgrade every subsequent caller
         # for the rest of the process. Side-looking depth resolution
         # depends on real_time_bin from this payload, so a cached None
         # would mis-route a station to the legacy fallback.
         return None
+    logger.info(
+        'CO-OPS depth retrieval complete for station %s.', station_id)
 
     _depth_cache[station_id] = depth_data
     return depth_data
@@ -506,15 +524,11 @@ def get_station_info(
         return _station_info_cache[station_id]
 
     url = f'{mdapi_url}/webapi/stations/{station_id}.json?units=metric'
-    try:
-        response = _rate_limited_get(url, timeout=120)
-        response.raise_for_status()
-        payload = response.json()
-    except requests.exceptions.RequestException as ex:
+    payload = _get_with_retry(url, str(station_id), 'station-metadata', logger)
+    if payload is None or not isinstance(payload, dict):
         logger.warning(
-            'CO-OPS station metadata retrieval failed for %s: %s',
-            station_id, ex)
-        _station_info_cache[station_id] = None
+            'CO-OPS station metadata retrieval failed for %s.',
+            station_id)
         return None
 
     stations = payload.get('stations') or []
@@ -1060,7 +1074,7 @@ def retrieve_t_and_c_station(
                 f'{date_i}&end_date={date_f}&station='
                 f'{retrieve_input.station}&product={variable}&datum='
                 f'{retrieve_input.datum}&time_zone=gmt&units='
-                f'metric&format=json'
+                f'metric&application={_COOPS_APPLICATION}&format=json'
             )
 
         elif variable == 'water_temperature':
@@ -1069,7 +1083,7 @@ def retrieve_t_and_c_station(
                 f'{date_i}&end_date={date_f}&station='
                 f'{retrieve_input.station}&product='
                 f'{variable}&time_zone='
-                f'gmt&units=metric&format=json'
+                f'gmt&units=metric&application={_COOPS_APPLICATION}&format=json'
             )
 
             t_c.station_url_2 = (
@@ -1088,7 +1102,7 @@ def retrieve_t_and_c_station(
                 f'{date_i}&end_date={date_f}&station='
                 f'{retrieve_input.station}&product='
                 f'{variable}&time_zone='
-                f'gmt&units=metric&format=json'
+                f'gmt&units=metric&application={_COOPS_APPLICATION}&format=json'
             )
 
             t_c.station_url_2 = (
@@ -1326,7 +1340,7 @@ def _probe_scan_for_data(
         url = (
             f'{api_url}/datagetter?begin_date={date_i}&end_date={date_f}'
             f'&station={station_id}&product=currents{bin_qs}'
-            f'&time_zone=gmt&units=metric&format=json'
+            f'&time_zone=gmt&units=metric&application={_COOPS_APPLICATION}&format=json'
         )
         context = (f'currents bin={bin_num} (probe scan)'
                    if bin_num is not None else 'currents (probe scan)')
@@ -1380,7 +1394,7 @@ def _probe_confirm_bin(
     url = (
         f'{api_url}/datagetter?end_date={end_date}&range=24'
         f'&station={station_id}&product=currents&bin={bin_num}'
-        f'&time_zone=gmt&units=metric&format=json'
+        f'&time_zone=gmt&units=metric&application={_COOPS_APPLICATION}&format=json'
     )
     obs = _get_with_retry(
         url, station_id, f'currents bin={bin_num} (probe confirm)', logger)
@@ -2200,7 +2214,7 @@ def _fetch_currents_chunked(
             url = (
                 f'{api_url}/datagetter?begin_date={date_i}&end_date={date_f}'
                 f'&station={station_id}&product=currents{bin_qs}'
-                f'&time_zone=gmt&units=metric&format=json'
+                f'&time_zone=gmt&units=metric&application={_COOPS_APPLICATION}&format=json'
             )
             context = f'currents bin={bin_num}' if bin_num is not None else 'currents'
             obs = _get_with_retry(url, station_id, context, logger)
@@ -2327,50 +2341,62 @@ def retrieve_tidal_predictions(
     t_c.start_dt = datetime.strptime(retrieve_input.start_date, '%Y%m%d%H%M%S')
     t_c.end_dt = datetime.strptime(retrieve_input.end_date, '%Y%m%d%H%M%S')
 
-    t_c.delta = timedelta(days=30)
+    # CO-OPS product=predictions supports up to 365 days per request (unlike
+    # 6-minute observations, which cap at 31 days). Using 365-day chunks cuts
+    # prediction HTTP volume by ~12x on year-long runs and avoids 403 blocks.
+    t_c.delta = timedelta(days=365)
     t_c.total_date, t_c.total_var = [], []
 
     while t_c.start_dt <= t_c.end_dt:
+        chunk_end = min(t_c.start_dt + t_c.delta, t_c.end_dt)
         date_i = t_c.start_dt.strftime('%Y%m%d%%20%H:%M')
-        date_f = (t_c.start_dt + t_c.delta).strftime('%Y%m%d%%20%H:%M')
+        date_f = chunk_end.strftime('%Y%m%d%%20%H:%M')
 
         t_c.station_url = (
             f'{t_c.api_url}/datagetter?begin_date={date_i}&end_date={date_f}'
             f'&station={retrieve_input.station}&product=predictions'
             f'&datum={retrieve_input.datum}&time_zone=gmt&units=metric'
-            f'&format=json'
+            f'&application={_COOPS_APPLICATION}&format=json'
         )
 
-        try:
-            response = _rate_limited_get(t_c.station_url, timeout=120)
-            response.raise_for_status()
-            obs = response.json()
-            logger.info(
-                'CO-OPS station %s contacted for tidal predictions.',
-                retrieve_input.station
-            )
-        except requests.exceptions.RequestException as ex:
+        obs = _get_with_retry(
+            t_c.station_url,
+            str(retrieve_input.station),
+            'tidal-predictions',
+            logger,
+            return_error_body=True,
+        )
+        if obs is None:
             logger.warning(
-                'CO-OPS tidal predictions retrieval failed for %s: %s',
-                retrieve_input.station, ex
+                'CO-OPS tidal predictions retrieval failed for %s (%s to %s)',
+                retrieve_input.station, date_i, date_f,
             )
             t_c.start_dt += t_c.delta
             continue
 
+        logger.info(
+            'CO-OPS station %s contacted for tidal predictions.',
+            retrieve_input.station,
+        )
+
         # Check for API error message (station doesn't support predictions)
         if 'error' in obs:
-            error_msg = obs['error'].get('message', str(obs['error']))
+            error_msg = (
+                obs['error'].get('message', str(obs['error']))
+                if isinstance(obs['error'], dict)
+                else str(obs['error'])
+            )
             logger.debug(
                 'CO-OPS API error for station %s: %s',
-                retrieve_input.station, error_msg
+                retrieve_input.station, error_msg,
             )
             # Return False to indicate station doesn't support predictions
             return False
 
-        if 'predictions' in obs.keys():
-            for i in range(len(obs['predictions'])):
-                t_c.total_date.append(obs['predictions'][i]['t'])
-                t_c.total_var.append(obs['predictions'][i]['v'])
+        if 'predictions' in obs:
+            for row in obs['predictions']:
+                t_c.total_date.append(row['t'])
+                t_c.total_var.append(row['v'])
 
         t_c.start_dt += t_c.delta
 
@@ -2468,26 +2494,20 @@ def retrieve_harmonic_constants(
         f'{mdapi_url}webapi/stations/{station}/harcon.json?units={units}'
     )
 
-    try:
-        resp = _rate_limited_get(harcon_url, timeout=TIMEOUT_SEC)
-        resp.raise_for_status()
-        response = resp.json()
-        logger.info(
-            'CO-OPS station %s contacted for harmonic constants retrieval.',
+    response = _get_with_retry(
+        harcon_url, str(station), 'harmonic-constants', logger,
+        return_error_body=True,
+    )
+    if response is None or not isinstance(response, dict):
+        logger.error(
+            'CO-OPS harmonic constants retrieval failed for station %s!',
             station,
         )
-    except requests.exceptions.RequestException as ex:
-        logger.error(
-            'CO-OPS harmonic constants retrieval failed for station %s! %s',
-            station, ex,
-        )
         return None
-    except Exception as ex:
-        logger.error(
-            'Unexpected error retrieving harmonic constants for station %s: %s',
-            station, ex,
-        )
-        return None
+    logger.info(
+        'CO-OPS station %s contacted for harmonic constants retrieval.',
+        station,
+    )
 
     # Check for API-level error (station may not have harmonic constants)
     if 'error' in response:
@@ -2583,21 +2603,26 @@ def find_nearest_tidal_stations(
     url_params = utils.Utils(config_file).read_config_section('urls', logger)
     mdapi_url = url_params['co_ops_mdapi_base_url']
 
-    # Get list of stations with tidal predictions
-    stations_url = f'{mdapi_url}/webapi/stations.json?type=tidepredictions'
+    # Get list of stations with tidal predictions (cached per mdapi_url)
+    with _tidal_stations_catalog_lock:
+        stations_list = _tidal_stations_catalog_cache.get(mdapi_url)
 
-    try:
-        response = _rate_limited_get(stations_url, timeout=120)
-        response.raise_for_status()
-        stations_data = response.json()
-    except Exception as ex:
-        logger.warning('Could not retrieve CO-OPS tidal stations list: %s', ex)
-        return []
-
-    if 'stations' not in stations_data or not stations_data['stations']:
-        logger.warning('No tidal prediction stations found in CO-OPS API '
-                       'response')
-        return []
+    if stations_list is None:
+        stations_url = f'{mdapi_url}/webapi/stations.json?type=tidepredictions'
+        stations_data = _get_with_retry(
+            stations_url, 'catalog', 'tidepredictions-stations', logger,
+        )
+        if not isinstance(stations_data, dict):
+            logger.warning('Could not retrieve CO-OPS tidal stations list.')
+            return []
+        stations_list = stations_data.get('stations') or []
+        if not stations_list:
+            logger.warning(
+                'No tidal prediction stations found in CO-OPS API response'
+            )
+            return []
+        with _tidal_stations_catalog_lock:
+            _tidal_stations_catalog_cache[mdapi_url] = stations_list
 
     # Calculate distance using Haversine distance
     def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -2612,7 +2637,7 @@ def find_nearest_tidal_stations(
 
     # Calculate distances for all stations
     station_distances = []
-    for station in stations_data['stations']:
+    for station in stations_list:
         try:
             slat = float(station['lat'])
             slon = float(station['lng'])
