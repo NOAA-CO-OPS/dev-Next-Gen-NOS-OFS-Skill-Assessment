@@ -2068,8 +2068,8 @@ def get_node_ofs(prop, logger, model_dataset=None):
 
     # Lazy load the model data (or reuse pre-loaded dataset)
     if model_dataset is not None:
-        model = model_dataset
         logger.info('Using pre-loaded model dataset (skipping intake_model)')
+        file_chunks = [[]]
     else:
         if not use_custom_files:
             dir_list = list_of_dir(prop, logger)
@@ -2090,34 +2090,40 @@ def get_node_ofs(prop, logger, model_dataset=None):
                 )
                 raise SystemExit(1)
 
-        prop.ctl_flag = 0  # Need flag to track control file production if
-        # user_input_location == True
-
         try:
             conf_settings = utils.Utils(_conf).read_config_section('settings', logger)
             chunk_size = int(conf_settings.get('file_chunk_size', 120))
         except (KeyError, AttributeError, ValueError, OSError):
             logger.warning("Could not read 'file_chunk_size' from config; defaulting to 120.")
             chunk_size = 120
-        if model_dataset is not None:
-            file_chunks = [[]]
-        else:
-            file_chunks = [list_files[i:i + chunk_size] for i in range(0, len(list_files), chunk_size)]
+        file_chunks = [list_files[i:i + chunk_size] for i in range(0, len(list_files), chunk_size)]
 
+    prop.ctl_flag = 0  # Need flag to track control file production if
+    # user_input_location == True
+    prop.cumulative_ts = 0
+
+    if True:
         for chunk_idx, chunk_list in enumerate(file_chunks):
             prop.is_first_chunk = (chunk_idx == 0)
-            logger.info(f'\n========== PROCESSING CHUNK {chunk_idx + 1} OF {len(file_chunks)} ==========')
+            prop.is_last_chunk = (chunk_idx == len(file_chunks) - 1)
+            if model_dataset is not None:
+                model = model_dataset
+                if not model:
+                    logger.error('No model files or URLs to load in intake! Exiting...')
+                    raise SystemExit(1)
+            else:
+                logger.info(f'\n========== PROCESSING CHUNK {chunk_idx + 1} OF {len(file_chunks)} ==========')
 
-            logging.info('About to start intake_scisa from get_node ...')
-            model = intake_model(chunk_list, prop, logger)
+                logging.info('About to start intake_scisa from get_node ...')
+                model = intake_model(chunk_list, prop, logger)
 
-            if not model:
-                logger.error('No model files or URLs to load in intake! Skipping chunk...')
-                continue
+                if not model:
+                    logger.error('No model files or URLs to load in intake! Skipping chunk...')
+                    continue
 
-            logging.info('Lazily loaded dataset complete for %s!', prop.whichcast)
+                logging.info('Lazily loaded dataset complete for %s!', prop.whichcast)
 
-            if use_custom_files and prop.is_first_chunk:
+            if model_dataset is None and use_custom_files and prop.is_first_chunk:
                 # Check if dates of loaded model data overlap with user-input dates
                 try:
                     date_overlap = has_date_overlap(
@@ -2383,8 +2389,8 @@ def get_node_ofs(prop, logger, model_dataset=None):
                         if _write_prd(prd_path, formatted_series,
                                       name_conventions[0], prop_local, logger,
                                       datum_offset):
-                            # Only record the artifact if it's the first chunk, otherwise we just appended
-                            if prop_local.is_first_chunk:
+                            # Record the artifact on the final chunk once all appends are complete
+                            if getattr(prop_local, 'is_last_chunk', True):
                                 cache_manifest.record_artifact(
                                     prd_path,
                                     cache_manifest.run_signature(
@@ -2506,6 +2512,34 @@ def get_node_ofs(prop, logger, model_dataset=None):
                 finally:
                     logger.info('[%s] thread finished', variable)
 
+            # Build any missing model .ctl files ONCE on the main thread across
+            # ALL variables in prop.var_list before the parallel variable fan-out
+            # (which deepcopies prop with var_list=[variable]).
+            if getattr(prop, 'is_first_chunk', True) and prop.ctl_flag == 0:
+                needs_model_ctl = bool(getattr(prop, 'user_input_location', False))
+                if not needs_model_ctl:
+                    for _v in prop.var_list:
+                        _nv = name_convent(_v)[0]
+                        _obs_ctl = (
+                            f'{prop.control_files_path}/{prop.ofs}_{_nv}_station.ctl'
+                        )
+                        if not (os.path.isfile(_obs_ctl) and os.path.getsize(_obs_ctl) > 0):
+                            continue
+                        if prop.ofsfiletype == 'fields':
+                            _mod_ctl = (
+                                f'{prop.control_files_path}/{prop.ofs}_{_nv}_model.ctl'
+                            )
+                        else:
+                            _mod_ctl = (
+                                f'{prop.control_files_path}/{prop.ofs}_{_nv}_model_station.ctl'
+                            )
+                        if not os.path.isfile(_mod_ctl):
+                            needs_model_ctl = True
+                            break
+                if needs_model_ctl:
+                    write_ofs_ctlfile(prop, model, logger)
+                    prop.ctl_flag += 1
+
             # Dispatch variable processing — parallel or sequential
             parallel_cfg = get_parallel_config(
                 logger,
@@ -2542,13 +2576,14 @@ def get_node_ofs(prop, logger, model_dataset=None):
                 for variable in prop.var_list:
                     _extract_variable(variable, prop)
 
-            try:
-                model.close()
-            except Exception:
-                pass
-            del model
-            import gc
-            gc.collect()
+            if model_dataset is None:
+                try:
+                    model.close()
+                except Exception:
+                    pass
+                del model
+                import gc
+                gc.collect()
 
     logger.info('Finished with model data processing!')
-    return None
+    return model if model_dataset is not None else None
