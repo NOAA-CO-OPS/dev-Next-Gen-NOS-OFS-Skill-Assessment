@@ -1043,8 +1043,10 @@ def _process_station_pair(i, read_station_ctl_file, read_ofs_ctl_file,
             )
             out['primary'] = primary
 
-        # Write / stamp only when we rebuilt the pair. A reused file is
-        # already on disk with a matching manifest entry.
+        # Write / queue manifest stamp only when we rebuilt the pair.
+        # Actual manifest update runs sequentially on the main thread in
+        # skill() after future.result() so parallel skill_workers never
+        # race on rewriting .cache_manifest.json (especially on Windows).
         if formatted_series is not None:
             _write_int_file(int_path, name_var, formatted_series[0])
             logger.info(
@@ -1054,16 +1056,12 @@ def _process_station_pair(i, read_station_ctl_file, read_ofs_ctl_file,
                 int_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
             elif getattr(prop, 'whichcast', None) == 'forecast_b':
                 int_extra['cycle_stride'] = _get_cycle_stride_sig(prop, logger)
-            # Stamp the run signature on the paired file so a same-parameter
-            # rerun reuses it and a changed-parameter run treats it as stale.
-            # Keyed on the long variable name to match the .prd/.obs writers.
-            cache_manifest.record_artifact(
+            out['_manifest_stamp'] = (
                 int_path,
                 cache_manifest.run_signature(
                     prop, variable=_NAME_TO_VARIABLE.get(name_var, name_var),
                     extra=int_extra),
-                prop.data_skill_1d_pair_path,
-                logger)
+            )
         # Water-level extrema (HW/LW) independent detection + ±3h pairing
         if name_var == 'wl' and prop.ofs[0] != 'l':
             mod_extrema = extract_water_level_extrema(
@@ -1245,6 +1243,11 @@ def skill(read_station_ctl_file, read_ofs_ctl_file, prop, name_var, logger):
             result = future.result()
             if result is None:
                 continue
+            stamp = result.get('_manifest_stamp')
+            if stamp is not None:
+                cache_manifest.record_artifact(
+                    stamp[0], stamp[1], prop.data_skill_1d_pair_path, logger
+                )
             _append_entry(output, result['primary'])
             if 'direction' in result:
                 _append_entry(output_dir, result['direction'])
