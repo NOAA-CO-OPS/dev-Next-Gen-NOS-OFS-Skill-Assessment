@@ -5,12 +5,14 @@ Generates Matplotlib scorecard figures matching the exact layout, typography,
 GridSpec geometry, colorbar split, and scalar-vs-currents organization of
 ``plot_forecast_hours._make_scorecard`` / ``make_flag_images``:
 
-- Scalar variables (``wl``, ``temp``, ``salt``) share a single multi-subplot
-  figure (``1 x n_vars``) with crisp white-bordered ``pcolormesh`` cells,
-  per-cell sample-size annotations, and a horizontal pass/fail colorbar under
-  each subplot marked at the variable's NOS target-error threshold.
-- Currents (``cu``) emit one scorecard per parent ADCP station with depth bins
-  sorted ``b01`` (top) -> largest (bottom), preventing overcrowded y-axes.
+- All assessed variables (``wl``, ``temp``, ``salt``, ``cu``) share a single
+  multi-subplot figure (``1 x n_vars``) with crisp white-bordered ``pcolormesh``
+  cells, per-cell sample-size annotations, and a horizontal pass/fail colorbar
+  under each subplot marked at the variable's NOS target-error threshold.
+- Currents (``cu``) collapse multi-bin ADCP stations to a single representative
+  bin per parent station (preferring CO-OPS ``real_time_bin``, then the
+  shallowest/near-surface bin from ``*_cu_station.ctl``, else ``b01``) so the
+  subplot stays compact alongside the scalar variables.
 - Forecast lead times are dynamically grouped into clean multi-hour bins
   (1h, 2h, 3h, 4h, 6h, 8h, 12h, 24h) across all contributing model cycles so
   long forecast windows (48h..120h) stay readable.
@@ -314,6 +316,124 @@ def _station_of(row_id: str) -> str:
     return re.sub(r'_[bB]\d+$', '', str(row_id))
 
 
+def _currents_row_sort_key(row_id: str) -> tuple[str, int, str]:
+    """Sort currents rows naturally by (parent_station, bin_num)."""
+    sid = str(row_id)
+    return (_station_of(sid), _bin_key(sid), sid)
+
+
+def _load_currents_ctl_depths(prop) -> dict[str, float]:
+    """Read per-bin observation depths (m, positive-down) from ``{ofs}_cu_station.ctl``."""
+    depths: dict[str, float] = {}
+    ctl_dir = getattr(prop, 'control_files_path', None)
+    ofs = getattr(prop, 'ofs', None)
+    if not ctl_dir or not ofs:
+        return depths
+    ctl_path = os.path.join(str(ctl_dir), f'{ofs}_cu_station.ctl')
+    if not os.path.isfile(ctl_path):
+        return depths
+    try:
+        from ofs_skill.obs_retrieval.station_ctl_file_extract import (
+            station_ctl_file_extract,
+        )
+
+        parsed = station_ctl_file_extract(ctl_path)
+        if parsed and len(parsed) >= 2:
+            for stn_row, coord_row in zip(parsed[0], parsed[1]):
+                if not stn_row or len(coord_row) <= 3:
+                    continue
+                try:
+                    d_val = float(coord_row[3])
+                except (TypeError, ValueError):
+                    continue
+                if np.isfinite(d_val) and d_val > 0.0:
+                    depths[str(stn_row[0])] = d_val
+    except Exception:
+        pass
+    return depths
+
+
+def _cached_coops_real_time_bin(parent_stn: str) -> int | None:
+    """Return cached CO-OPS ``real_time_bin`` if already in memory (no HTTP calls)."""
+    try:
+        from ofs_skill.obs_retrieval import retrieve_t_and_c_station as _rtc
+
+        payload = getattr(_rtc, '_depth_cache', {}).get(parent_stn)
+        if isinstance(payload, dict) and payload.get('real_time_bin') is not None:
+            return int(payload['real_time_bin'])
+    except Exception:
+        pass
+    return None
+
+
+def _select_one_bin_per_currents_station(
+    cu_bins: pd.DataFrame,
+    prop,
+    logger: Logger,
+) -> pd.DataFrame:
+    """Select one representative bin per parent ADCP/current station for scorecard plotting.
+
+    Selection priority for multi-bin stations:
+    1. Cached CO-OPS ``real_time_bin`` (official PORTS dissemination bin), if present.
+    2. Shallowest positive observation depth from ``{ofs}_cu_station.ctl`` (picks the
+       near-surface bin accurately for both downward- and upward-looking ADCPs).
+    3. Smallest bin number (``b01``), breaking ties by highest total ``n_points``.
+    """
+    if cu_bins.empty or 'station_id' not in cu_bins.columns:
+        return cu_bins
+
+    ctl_depths = _load_currents_ctl_depths(prop)
+    totals = cu_bins.groupby('station_id')['n_points'].sum().to_dict()
+
+    chosen_ids: set[str] = set()
+    by_parent: dict[str, list[str]] = {}
+    for sid in cu_bins['station_id'].astype(str).unique():
+        by_parent.setdefault(_station_of(sid), []).append(sid)
+
+    for parent_stn, candidates in sorted(by_parent.items()):
+        if len(candidates) == 1:
+            chosen_ids.add(candidates[0])
+            continue
+
+        rtb = _cached_coops_real_time_bin(parent_stn)
+        if rtb is not None:
+            rtb_matches = [c for c in candidates if _bin_key(c) == rtb]
+            if rtb_matches:
+                chosen_ids.add(rtb_matches[0])
+                continue
+
+        with_depth = [c for c in candidates if c in ctl_depths]
+        if with_depth:
+            best = min(
+                with_depth,
+                key=lambda c: (
+                    ctl_depths[c],
+                    -int(totals.get(c, 0)),
+                    _bin_key(c),
+                    c,
+                ),
+            )
+            chosen_ids.add(best)
+            continue
+
+        best = min(
+            candidates,
+            key=lambda c: (_bin_key(c) or 9999, -int(totals.get(c, 0)), c),
+        )
+        chosen_ids.add(best)
+
+    if len(chosen_ids) < cu_bins['station_id'].nunique():
+        logger.info(
+            'Scorecard currents subplot: selected %d representative station bin(s) '
+            'from %d total bin series: %s',
+            len(chosen_ids),
+            int(cu_bins['station_id'].nunique()),
+            sorted(chosen_ids, key=_currents_row_sort_key),
+        )
+
+    return cu_bins[cu_bins['station_id'].astype(str).isin(chosen_ids)].copy()
+
+
 def _format_dates_for_title(prop) -> tuple[str, str]:
     if 'T' in str(prop.start_date_full):
         start_date_title = str(prop.start_date_full).split('T')[0]
@@ -474,15 +594,18 @@ def _render_matplotlib_scorecard(
     n_vars = len(var_entries)
     grid_rows, grid_cols = 1, max(n_vars, 1)
 
+    max_rows = max((entry[1].shape[0] for entry in var_entries), default=1)
     per_var_w = 7.0
-    per_row_h = 8.0
+    # Base 8 in panel height up to ~32 rows; expand gently for dense multi-bin grids
+    panel_h = max(8.0, min(28.0, max_rows * 0.25))
     fig = plt.figure(
-        figsize=(max(per_var_w * grid_cols, 9), per_row_h * grid_rows + 1.8),
+        figsize=(max(per_var_w * grid_cols, 9), panel_h * grid_rows + 1.8),
     )
+    cbar_ratio = min(0.05, 0.40 / panel_h)
     gs = fig.add_gridspec(
         nrows=grid_rows + 1,
         ncols=grid_cols,
-        height_ratios=[1] * grid_rows + [0.05],
+        height_ratios=[1] * grid_rows + [cbar_ratio],
         top=0.88,
         bottom=0.10,
         left=left_margin,
@@ -555,10 +678,17 @@ def _render_matplotlib_scorecard(
 
             row_labels = [str(r) for r in df.index]
             n_rows = data.shape[0]
-            y_step = int(np.ceil(n_rows / 30)) if n_rows > 30 else 1
+            max_labeled_rows = max(30, int(panel_h * 4))
+            y_step = (
+                int(np.ceil(n_rows / max_labeled_rows))
+                if n_rows > max_labeled_rows
+                else 1
+            )
+            y_fontsize = 12 if n_rows <= 35 else (10 if n_rows <= 65 else 8.5)
             ax.set_yticks(np.arange(0, n_rows, y_step) + 0.5)
             ax.set_yticklabels(
-                [row_labels[i] for i in range(0, n_rows, y_step)], fontsize=12
+                [row_labels[i] for i in range(0, n_rows, y_step)],
+                fontsize=y_fontsize,
             )
             ax.set_ylabel('Station ID', fontsize=18)
             ax.set_xlabel('Forecast horizon (hours)', fontsize=18)
@@ -767,15 +897,9 @@ def emit_horizon_rmse_scorecards(
     stride_sig: str,
     logger: Logger,
 ) -> None:
-    """Emit ``make_flag_images``-formatted Matplotlib PNG scorecards once all
-    variables in the run have been processed:
-
-    * Scalar variables (``wl``, ``temp``, ``salt``) share a single combined
-      ``1 x n_vars`` scorecard PNG:
-      ``{ofs}_rmse_scorecard_horizonbins_stride-{stride}_{filetype}.png``
-    * Currents (``cu``) emit one scorecard PNG per parent ADCP station with
-      depth bins sorted ``b01`` (top) -> largest (bottom):
-      ``{ofs}_rmse_scorecard_currents_{station}_horizonbins_stride-{stride}_{filetype}.png``
+    """Emit a single ``make_flag_images``-formatted Matplotlib PNG scorecard
+    across all assessed variables (``wl``, ``temp``, ``salt``, ``cu``):
+    ``{ofs}_rmse_scorecard_horizonbins_stride-{stride}_{filetype}.png``
     """
     if not collected_by_var:
         return
@@ -787,60 +911,59 @@ def emit_horizon_rmse_scorecards(
     )
     os.makedirs(out_dir, exist_ok=True)
 
-    # 1. Scalar variables (wl, temp, salt) share the main scorecard (1 x n_vars)
-    scalar_order = [v for v in ('wl', 'temp', 'salt') if v in collected_by_var]
-    if scalar_order:
-        scalar_entries = []
-        for nv in scalar_order:
-            s_bins, bin_w = collected_by_var[nv]
-            mat_df, count_df, col_labels = _pivot_station_matrix(s_bins, bin_w)
-            if not mat_df.empty:
-                scalar_entries.append((nv, mat_df, count_df, col_labels, bin_w))
-        if scalar_entries:
-            out_png = os.path.join(
-                out_dir,
-                f'{prop.ofs}_rmse_scorecard_horizonbins_'
-                f'stride-{stride_sig}_{prop.ofsfiletype}.png',
-            )
-            _render_matplotlib_scorecard(
-                prop=prop,
-                logger=logger,
-                var_entries=scalar_entries,
-                output_file=out_png,
-                stride_sig=stride_sig,
-                left_margin=0.18 if len(scalar_entries) == 1 else 0.10,
-                title_fontsize=18,
-                cbar_frac=1.0,
-                cbar_gap=0.03,
-            )
+    # Include all assessed variables (wl, temp, salt, cu) in a single 1 x n_vars figure,
+    # collapsing multi-bin ADCP current stations to 1 representative bin per station.
+    var_order = [v for v in ('wl', 'temp', 'salt', 'cu') if v in collected_by_var]
+    var_entries = []
+    for nv in var_order:
+        s_bins, bin_w = collected_by_var[nv]
+        if nv == 'cu':
+            s_bins = _select_one_bin_per_currents_station(s_bins, prop, logger)
+            row_sort = _currents_row_sort_key
+        else:
+            row_sort = None
+        if s_bins.empty:
+            continue
+        mat_df, count_df, col_labels = _pivot_station_matrix(
+            s_bins, bin_w, row_sort=row_sort
+        )
+        if not mat_df.empty:
+            var_entries.append((nv, mat_df, count_df, col_labels, bin_w))
 
-    # 2. Currents (cu): one scorecard per parent station, rows sorted b01 -> largest
-    if 'cu' in collected_by_var:
-        cu_bins, cu_bin_w = collected_by_var['cu']
-        parent_stations = sorted({_station_of(sid) for sid in cu_bins['station_id']})
-        for parent_stn in parent_stations:
-            sub = cu_bins[cu_bins['station_id'].map(_station_of) == parent_stn]
-            if sub.empty:
-                continue
-            mat_df, count_df, col_labels = _pivot_station_matrix(
-                sub, cu_bin_w, row_sort=_bin_key
-            )
-            if mat_df.empty:
-                continue
-            out_cu_png = os.path.join(
-                out_dir,
-                f'{prop.ofs}_rmse_scorecard_currents_{parent_stn}_horizonbins_'
-                f'stride-{stride_sig}_{prop.ofsfiletype}.png',
-            )
-            _render_matplotlib_scorecard(
-                prop=prop,
-                logger=logger,
-                var_entries=[('cu', mat_df, count_df, col_labels, cu_bin_w)],
-                output_file=out_cu_png,
-                stride_sig=stride_sig,
-                title_prefix=f'Current station {parent_stn}',
-                left_margin=0.25,
-                title_fontsize=15,
-                cbar_frac=1.0,
-                cbar_gap=0.03,
-            )
+    if not var_entries:
+        return
+
+    # Remove any leftover per-station currents PNGs from earlier runs so old
+    # split files do not linger alongside the unified scorecard.
+    legacy_prefix = f'{prop.ofs}_rmse_scorecard_currents_'
+    legacy_suffix = f'_horizonbins_stride-{stride_sig}_{prop.ofsfiletype}.png'
+    try:
+        for fname in os.listdir(out_dir):
+            if fname.startswith(legacy_prefix) and fname.endswith(legacy_suffix):
+                try:
+                    os.remove(os.path.join(out_dir, fname))
+                    logger.info(
+                        'Removed superseded per-station currents scorecard: %s',
+                        fname,
+                    )
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+    out_png = os.path.join(
+        out_dir,
+        f'{prop.ofs}_rmse_scorecard_horizonbins_'
+        f'stride-{stride_sig}_{prop.ofsfiletype}.png',
+    )
+    _render_matplotlib_scorecard(
+        prop=prop,
+        logger=logger,
+        var_entries=var_entries,
+        output_file=out_png,
+        stride_sig=stride_sig,
+        left_margin=0.18 if len(var_entries) == 1 else 0.09,
+        title_fontsize=18,
+        cbar_frac=1.0,
+        cbar_gap=0.03,
+    )

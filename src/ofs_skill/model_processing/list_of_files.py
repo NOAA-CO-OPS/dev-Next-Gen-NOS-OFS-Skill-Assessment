@@ -307,46 +307,249 @@ def check_s3_for_file(file, logger):
             return False
 
 
-def _get_active_cycles(prop: Any, logger: Logger) -> tuple[list[str], int, int, int]:
-    """Return (active_cycle_strs, cycle_span_hours, day_stride, fcstlength)."""
-    fcstlength, fcstcycles = get_fcst_hours(prop.ofs)
-    day_stride = 1
+def _parse_prop_start_dt(prop: Any) -> datetime | None:
+    """Parse the full start datetime (preserving hour/minute) from ``prop``."""
+    raw_full = getattr(prop, 'start_date_full', None)
+    if raw_full:
+        text = str(raw_full).strip()
+        for fmt in ('%Y-%m-%dT%H:%M:%SZ', '%Y%m%d-%H:%M:%S'):
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+    raw_short = getattr(prop, 'startdate', None)
+    if raw_short:
+        text = str(raw_short).strip()
+        for fmt in ('%Y%m%d%H', '%Y%m%d'):
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+    return None
 
-    # Striding only applies to forecast_b (never nowcast, hindcast, or forecast_a)
-    if prop.whichcast != 'forecast_b':
-        cycle_strs = [f'{item:02}' for item in fcstcycles]
-        return cycle_strs, int(24 / len(cycle_strs)), day_stride, fcstlength
+
+def _resolve_forecast_b_schedule(
+    prop: Any, logger: Logger, *, log_selection: bool = True
+) -> dict[str, Any]:
+    """Resolve the ``forecast_b`` cycle-stride schedule and starting cycle.
+
+    Starting cycle priority:
+    1. Explicit CLI override ``prop.cycle_stride_start`` (e.g. ``'06z'``, ``'12z'``)
+    2. ``[settings] cycle_stride_start`` in ``conf/ofs_dps.conf`` (when not ``'auto'``)
+    3. Automatic (``'auto'``, default): picks the model cycle closest in UTC time
+       to ``prop.start_date_full`` (ties broken to the earlier cycle ``<= start_dt``).
+    """
+    fcstlength, fcstcycles = get_fcst_hours(prop.ofs)
+    fcstcycles = list(fcstcycles)
+    n_cyc = len(fcstcycles)
+    base_step_hrs = int(24 / n_cyc)
+
+    if getattr(prop, 'whichcast', None) != 'forecast_b':
+        cycle_strs = [f'{item:02d}' for item in fcstcycles]
+        return {
+            'fcstcycles': fcstcycles,
+            'anchor_date': None,
+            'anchor_idx': 0,
+            'anchor_cycle_str': cycle_strs[0],
+            'stride_sig': '1',
+            'cycle_step': 1,
+            'cycle_span_hrs': base_step_hrs,
+            'day_stride': 1,
+            'fcstlength': fcstlength,
+            'active_cycle_strs': cycle_strs,
+            'is_strided': False,
+        }
 
     _conf = getattr(prop, 'config_file', None)
+    conf_settings: dict[str, Any] = {}
     try:
         conf_settings = utils.Utils(_conf).read_config_section('settings', logger)
-        raw_stride = str(conf_settings.get('cycle_stride', '1')).strip().lower()
     except Exception:
-        raw_stride = '1'
+        conf_settings = {}
+
+    cli_stride = getattr(prop, 'cycle_stride', None)
+    raw_stride = (
+        str(cli_stride).strip().lower()
+        if cli_stride is not None and str(cli_stride).strip() != ''
+        else str(conf_settings.get('cycle_stride', '1')).strip().lower()
+    )
+
+    cli_start = getattr(prop, 'cycle_stride_start', None)
+    raw_start_cycle = (
+        str(cli_start).strip().lower()
+        if cli_start is not None and str(cli_start).strip() != ''
+        else str(conf_settings.get('cycle_stride_start', 'auto')).strip().lower()
+    )
 
     if raw_stride == 'max':
-        fcstcycles = fcstcycles[:1]  # First cycle of the day only (e.g. 00z or 03z)
+        stride_sig = 'max'
+        cycle_step = max(1, fcstlength // base_step_hrs)
         cycle_span_hrs = fcstlength
         day_stride = max(1, fcstlength // 24)
-        logger.info(
-            'Applying cycle_stride=max for %s: using cycle %02dz every %d day(s) (%dh horizon)',
-            prop.ofs, fcstcycles[0], day_stride, cycle_span_hrs,
-        )
+        stride_active = True
     else:
         try:
             stride = max(1, int(raw_stride))
         except ValueError:
+            if log_selection and logger is not None:
+                logger.warning(
+                    'Invalid cycle_stride=%r; defaulting to 1.', raw_stride
+                )
             stride = 1
-        if stride > 1 and len(fcstcycles) > 1:
-            fcstcycles = fcstcycles[::stride]
-            logger.info(
-                'Applying cycle_stride=%d for %s: using cycles %s',
-                stride, prop.ofs, [f'{c:02}z' for c in fcstcycles],
-            )
-        cycle_span_hrs = min(fcstlength, int(24 / len(fcstcycles)))
+        stride_sig = str(stride)
+        cycle_step = stride
+        cycle_span_hrs = min(fcstlength, stride * base_step_hrs)
+        day_stride = max(1, (stride * base_step_hrs) // 24) if stride * base_step_hrs >= 24 else 1
+        stride_active = stride > 1
 
-    cycle_strs = [f'{item:02}' for item in fcstcycles]
-    return cycle_strs, cycle_span_hrs, day_stride, fcstlength
+    explicit_start = raw_start_cycle not in ('', 'auto', 'none')
+    start_dt = _parse_prop_start_dt(prop)
+    anchor_date = start_dt.date() if start_dt is not None else None
+    anchor_idx = 0
+
+    if explicit_start:
+        cleaned = raw_start_cycle.rstrip('z').strip()
+        try:
+            target_hr = int(cleaned)
+            if not 0 <= target_hr <= 23:
+                raise ValueError('hour out of range')
+            anchor_idx = min(
+                range(n_cyc),
+                key=lambda idx: (
+                    min(
+                        (fcstcycles[idx] - target_hr) % 24,
+                        (target_hr - fcstcycles[idx]) % 24,
+                    ),
+                    fcstcycles[idx],
+                ),
+            )
+            if fcstcycles[anchor_idx] != target_hr and log_selection and logger is not None:
+                logger.info(
+                    'Requested cycle_stride_start=%s snapped to nearest %s '
+                    'model cycle %02dz.',
+                    raw_start_cycle, prop.ofs, fcstcycles[anchor_idx],
+                )
+        except ValueError:
+            if log_selection and logger is not None:
+                logger.warning(
+                    'Invalid cycle_stride_start=%r; falling back to auto '
+                    '(closest cycle to start_date_full).',
+                    raw_start_cycle,
+                )
+            explicit_start = False
+
+    if not explicit_start and start_dt is not None:
+        # Pick the model cycle on start_date (or start_date + 1 day for late
+        # evening starts like 23Z where next-day 00Z is 1h away) closest to
+        # start_dt; exact midpoint ties break to the earlier cycle <= start_dt.
+        candidates = []
+        for day_off in (0, 1):
+            cand_date = start_dt.date() + timedelta(days=day_off)
+            for idx, cyc_hr in enumerate(fcstcycles):
+                cand_dt = datetime(
+                    cand_date.year, cand_date.month, cand_date.day, cyc_hr, 0, 0
+                )
+                dist_sec = abs((cand_dt - start_dt).total_seconds())
+                tie = 0 if cand_dt <= start_dt else 1
+                candidates.append((dist_sec, tie, cand_dt, cand_date, idx))
+        candidates.sort()
+        _, _, _, anchor_date, anchor_idx = candidates[0]
+
+    is_strided = stride_active or explicit_start
+    if is_strided:
+        visited_indices = sorted(
+            {(anchor_idx + m * cycle_step) % n_cyc for m in range(n_cyc)}
+        )
+    else:
+        visited_indices = list(range(n_cyc))
+    active_cycle_strs = [f'{fcstcycles[idx]:02d}' for idx in visited_indices]
+    anchor_cycle_str = f'{fcstcycles[anchor_idx]:02d}'
+
+    if is_strided and log_selection and logger is not None:
+        anchor_desc = (
+            f'{anchor_date} {anchor_cycle_str}z'
+            if anchor_date is not None
+            else f'{anchor_cycle_str}z'
+        )
+        if stride_sig == 'max':
+            logger.info(
+                'Applying cycle_stride=max for %s starting at %s '
+                '(every %d cycle slot(s), %dh horizon)',
+                prop.ofs, anchor_desc, cycle_step, cycle_span_hrs,
+            )
+        else:
+            logger.info(
+                'Applying cycle_stride=%s for %s starting at %s '
+                '(active cycles: %s, %dh horizon)',
+                stride_sig,
+                prop.ofs,
+                anchor_desc,
+                [f'{c}z' for c in active_cycle_strs],
+                cycle_span_hrs,
+            )
+
+    return {
+        'fcstcycles': fcstcycles,
+        'anchor_date': anchor_date,
+        'anchor_idx': anchor_idx,
+        'anchor_cycle_str': anchor_cycle_str,
+        'stride_sig': stride_sig,
+        'cycle_step': cycle_step,
+        'cycle_span_hrs': cycle_span_hrs,
+        'day_stride': day_stride,
+        'fcstlength': fcstlength,
+        'active_cycle_strs': active_cycle_strs,
+        'is_strided': is_strided,
+    }
+
+
+def _is_forecast_b_cycle_selected(
+    sched: dict[str, Any], file_date: Any, cyc_str: str
+) -> bool:
+    """Return True when ``(file_date, cyc_str)`` is on the active stride schedule."""
+    if not sched.get('is_strided', False):
+        return cyc_str in sched['active_cycle_strs']
+
+    try:
+        cyc_int = int(cyc_str)
+    except (TypeError, ValueError):
+        return False
+
+    fcstcycles = sched['fcstcycles']
+    if cyc_int not in fcstcycles:
+        return False
+
+    anchor_date = sched.get('anchor_date')
+    if anchor_date is None:
+        return cyc_str in sched['active_cycle_strs']
+
+    if hasattr(file_date, 'date'):
+        file_date = file_date.date()
+
+    idx = fcstcycles.index(cyc_int)
+    n_cyc = len(fcstcycles)
+    k = (file_date - anchor_date).days * n_cyc + (idx - sched['anchor_idx'])
+    return k >= 0 and (k % sched['cycle_step'] == 0)
+
+
+def get_forecast_b_manifest_extra(prop: Any, logger: Logger) -> dict[str, str]:
+    """Canonical manifest signature fields for ``forecast_b`` artifacts."""
+    sched = _resolve_forecast_b_schedule(prop, logger, log_selection=False)
+    extra = {'cycle_stride': sched['stride_sig']}
+    if sched['is_strided']:
+        extra['cycle_stride_start'] = f"{sched['anchor_cycle_str']}z"
+    return extra
+
+
+def _get_active_cycles(prop: Any, logger: Logger) -> tuple[list[str], int, int, int]:
+    """Return (active_cycle_strs, cycle_span_hours, day_stride, fcstlength)."""
+    sched = _resolve_forecast_b_schedule(prop, logger)
+    return (
+        sched['active_cycle_strs'],
+        sched['cycle_span_hrs'],
+        sched['day_stride'],
+        sched['fcstlength'],
+    )
 
 
 def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[str]:
@@ -430,7 +633,10 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
         logger.error(f'Unable to extract date from path: {dir_path}')
         return files
 
-    fcstcycles, cycle_span_hrs, day_stride, fcstlength = _get_active_cycles(prop, logger)
+    stride_sched = _resolve_forecast_b_schedule(prop, logger, log_selection=False)
+    fcstcycles = stride_sched['active_cycle_strs']
+    cycle_span_hrs = stride_sched['cycle_span_hrs']
+    fcstlength = stride_sched['fcstlength']
 
     # Switch fcstcycles if using forecast_a
     if prop.whichcast == 'forecast_a':
@@ -477,15 +683,20 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
     else:
         d_t = 3
 
-    range_start = datetime.strptime(prop.startdate[:8], '%Y%m%d')
-
     for date_obj in date_objs:
-        if day_stride > 1 and (date_obj - range_start).days % day_stride != 0:
-            continue
         day_date_str = date_obj.strftime('%Y%m%d')
+        if prop.whichcast == 'forecast_b':
+            day_cycles = [
+                c for c in fcstcycles
+                if _is_forecast_b_cycle_selected(stride_sched, date_obj, c)
+            ]
+        else:
+            day_cycles = list(fcstcycles)
+        if not day_cycles:
+            continue
 
         if prop.ofsfiletype == 'stations':
-            for cycle in fcstcycles:
+            for cycle in day_cycles:
                 if prop.ofs in ('stofs_3d_atl', 'stofs_3d_pac'):
                     filename = f'{prop.ofs}.t{cycle}z.points.cwl.temp.salt.vel.nc'
                 elif prop.ofs in ('stofs_2d_glo'):
@@ -515,13 +726,15 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
                     hour_ranges = [(1, 12), (13, 24)]
                 else:
                     cast_prefix = 'f'
-                    # Forecast: 12-hour ranges up to forecast length
+                    max_stofs_hrs = (
+                        cycle_span_hrs if prop.whichcast == 'forecast_b' else fcstlength
+                    )
                     hour_ranges = []
-                    for end_hr in range(12, fcstlength + 1, 12):
+                    for end_hr in range(12, max_stofs_hrs + 1, 12):
                         start_hr = end_hr - 11
                         hour_ranges.append((start_hr, end_hr))
 
-                for cycle in fcstcycles:
+                for cycle in day_cycles:
                     for start_hr, end_hr in hour_ranges:
                         hr_range = f'{cast_prefix}{str(start_hr).zfill(3)}_{str(end_hr).zfill(3)}'
                         # 3D field files for each variable
@@ -531,7 +744,7 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
                             files.append(filepath)
 
             elif prop.ofs in ('stofs_2d_glo'):
-                for cycle in fcstcycles:
+                for cycle in day_cycles:
                     # For now we're just doing the combined water level ("cwl").
                     files.append(f'{dir_path}//{prop.ofs}.t{cycle}z.fields.cwl.nc')
 
@@ -558,7 +771,7 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
                     cast_prefix = 'n'
                     hrstrings = ['001']
 
-                for cycle in fcstcycles:
+                for cycle in day_cycles:
                     for hrstring in hrstrings:
                         if date_obj >= datechange:
                             # New format: cbofs.t00z.20251215.fields.n001.nc
@@ -780,7 +993,9 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
         use_s3_fallback = False
         force_nodd_streaming = False
 
-    active_cycles, cycle_span_hrs, day_stride, _ = _get_active_cycles(prop, logger)
+    stride_sched = _resolve_forecast_b_schedule(prop, logger, log_selection=True)
+    active_cycles = stride_sched['active_cycle_strs']
+    cycle_span_hrs = stride_sched['cycle_span_hrs']
     range_start_dt = datetime.strptime(prop.startdate[:-2], '%Y%m%d')
 
     list_files = []
@@ -1183,15 +1398,17 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                 # Old file format:
                 # nos.cbofs.fields.f001.20240901.t00z.nc
 
-                # Skip off-stride STOFS directories when day_stride > 1
-                if (day_stride > 1
-                        and prop.ofs in ('stofs_3d_atl', 'stofs_3d_pac', 'stofs_2d_glo')):
+                stofs_dir_dt = None
+                if prop.ofs in ('stofs_3d_atl', 'stofs_3d_pac', 'stofs_2d_glo'):
                     dir_name = Path(dir_list[i_index]).name
                     if '.' in dir_name:
                         _, date_part = dir_name.rsplit('.', 1)
                         if len(date_part) == 8 and date_part.isdigit():
-                            dir_dt = datetime.strptime(date_part, '%Y%m%d')
-                            if (dir_dt - range_start_dt).days % day_stride != 0:
+                            stofs_dir_dt = datetime.strptime(date_part, '%Y%m%d')
+                            if stride_sched['is_strided'] and not any(
+                                _is_forecast_b_cycle_selected(stride_sched, stofs_dir_dt, c)
+                                for c in active_cycles
+                            ):
                                 continue
 
                 try:
@@ -1215,29 +1432,30 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                         # Old file names
                         if 'nos.' in af_name:
                             if 'fields.f' in af_name and prop.ofsfiletype == 'fields':
-                                if 'f0' in af_name:
-                                    checkstr = (spltstr[-4][-3:] + spltstr[-2][1:3]
-                                                + spltstr[-3][-2:])
-                                    file_dt = datetime.strptime(spltstr[-3], '%Y%m%d')
-                                    if (checkstr not in hr_cyc_day
-                                        and checkstr[-4:-2] in active_cycles
-                                        and (file_dt - range_start_dt).days % day_stride == 0
-                                        and (file_dt >= range_start_dt - timedelta(days=ndays))
-                                        and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
-                                        and checkstr[0:3] != '000'
-                                        and int(checkstr[0:3]) >= 1
-                                        and int(checkstr[0:3]) <= cycle_span_hrs
-                                        ):
-                                        hr_cyc_day.append(checkstr)
-                                        files.append(af_name)
+                                checkstr = (spltstr[-4][-3:] + spltstr[-2][1:3]
+                                            + spltstr[-3][-2:])
+                                file_dt = datetime.strptime(spltstr[-3], '%Y%m%d')
+                                if (checkstr not in hr_cyc_day
+                                    and checkstr[0:3].isdigit()
+                                    and _is_forecast_b_cycle_selected(
+                                        stride_sched, file_dt, checkstr[-4:-2]
+                                    )
+                                    and (file_dt >= range_start_dt - timedelta(days=ndays))
+                                    and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
+                                    and checkstr[0:3] != '000'
+                                    and 1 <= int(checkstr[0:3]) <= cycle_span_hrs
+                                    ):
+                                    hr_cyc_day.append(checkstr)
+                                    files.append(af_name)
                             elif ('stations.f' in af_name and
                                   prop.ofsfiletype == 'stations'):
                                 checkstr = ('999' + spltstr[-2][1:3]
                                             + spltstr[-3][-2:])
                                 file_dt = datetime.strptime(spltstr[-3], '%Y%m%d')
                                 if (checkstr not in hr_cyc_day
-                                    and checkstr[-4:-2] in active_cycles
-                                    and (file_dt - range_start_dt).days % day_stride == 0
+                                    and _is_forecast_b_cycle_selected(
+                                        stride_sched, file_dt, checkstr[-4:-2]
+                                    )
                                     and (file_dt >= range_start_dt - timedelta(days=ndays))
                                     and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
                                     ):
@@ -1246,29 +1464,30 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                         # New file names
                         elif 'nos.' not in af_name:
                             if 'fields.f' in af_name and prop.ofsfiletype == 'fields':
-                                if 'f0' in af_name:
-                                    checkstr = (spltstr[-2][-3:] + spltstr[-5][1:3]
-                                                + spltstr[-4][-2:])
-                                    file_dt = datetime.strptime(spltstr[-4], '%Y%m%d')
-                                    if (checkstr not in hr_cyc_day
-                                        and checkstr[-4:-2] in active_cycles
-                                        and (file_dt - range_start_dt).days % day_stride == 0
-                                        and (file_dt >= range_start_dt - timedelta(days=ndays))
-                                        and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
-                                        and checkstr[0:3] != '000'
-                                        and int(checkstr[0:3]) >= 1
-                                        and int(checkstr[0:3]) <= cycle_span_hrs
-                                        ):
-                                        hr_cyc_day.append(checkstr)
-                                        files.append(af_name)
+                                checkstr = (spltstr[-2][-3:] + spltstr[-5][1:3]
+                                            + spltstr[-4][-2:])
+                                file_dt = datetime.strptime(spltstr[-4], '%Y%m%d')
+                                if (checkstr not in hr_cyc_day
+                                    and checkstr[0:3].isdigit()
+                                    and _is_forecast_b_cycle_selected(
+                                        stride_sched, file_dt, checkstr[-4:-2]
+                                    )
+                                    and (file_dt >= range_start_dt - timedelta(days=ndays))
+                                    and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
+                                    and checkstr[0:3] != '000'
+                                    and 1 <= int(checkstr[0:3]) <= cycle_span_hrs
+                                    ):
+                                    hr_cyc_day.append(checkstr)
+                                    files.append(af_name)
                             elif ('stations.f' in af_name and
                                   prop.ofsfiletype == 'stations'):
                                 checkstr = ('999' + spltstr[-5][1:3]
                                             + spltstr[-4][-2:])
                                 file_dt = datetime.strptime(spltstr[-4], '%Y%m%d')
                                 if (checkstr not in hr_cyc_day
-                                    and checkstr[-4:-2] in active_cycles
-                                    and (file_dt - range_start_dt).days % day_stride == 0
+                                    and _is_forecast_b_cycle_selected(
+                                        stride_sched, file_dt, checkstr[-4:-2]
+                                    )
                                     and (file_dt >= range_start_dt - timedelta(days=ndays))
                                     and (file_dt <= datetime.strptime(prop.enddate[:-2], '%Y%m%d'))
                                     and checkstr[0:3] != '000'
@@ -1276,19 +1495,25 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                                     hr_cyc_day.append(checkstr)
                                     files.append(af_name)
                             elif prop.ofs in ('stofs_3d_atl', 'stofs_3d_pac'):    # add stofs filename format
-                                if ('f0' in af_name and 'fields' in af_name
+                                cyc = af_name.split('.')[1][1:3]
+                                if stofs_dir_dt is not None and not _is_forecast_b_cycle_selected(
+                                    stride_sched, stofs_dir_dt, cyc
+                                ):
+                                    continue
+                                if ('_f' in af_name and 'fields' in af_name
                                         and prop.ofsfiletype == 'fields'):  # skiping filed2d post process:
                                     # Split the string based on underscores and periods
                                     spltstr = af_name.split('_')
-                                    # Extract the values
-                                    checkstr1 = spltstr[-2][-2:]
-                                    checkstr2 = spltstr[-1].split('.')[0][1:3]
-
-                                    if ((int(checkstr2) - 1 >= int(prop.startdate[-2:]))
-                                        and (int(checkstr1) - 1 <= int(prop.enddate[-2:]))
+                                    # Extract start/end forecast hours (e.g. f001_012.nc)
+                                    checkstr1 = spltstr[-2][-3:]
+                                    end_hr_str = spltstr[-1].split('.')[0]
+                                    if (end_hr_str.isdigit()
+                                        and int(end_hr_str) <= cycle_span_hrs
                                         ):
                                         files.append(af_name)
-                                        hr_cyc_day.append(checkstr1)
+                                        hr_cyc_day.append(
+                                            checkstr1.zfill(3) + cyc + '00'
+                                        )
                                 elif (prop.ofsfiletype == 'stations'
                                       and 'points' in af_name
                                       and af_name.endswith('.nc')):
@@ -1298,22 +1523,21 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                                     # so key the sort string off the model
                                     # cycle, same as the stofs_2d_glo branch.
                                     files.append(af_name)
-                                    hr_cyc_day.append(
-                                        '000' + af_name.split('.')[1][1:3] + '00')
+                                    hr_cyc_day.append('000' + cyc + '00')
                             elif prop.ofs in ['stofs_2d_glo']:
                                 # STOFS-2D-Global files each contain the full timeseries,
                                 # so we filter only on:
                                 # (1) station vs fields;
                                 # (2) netcdf format;
                                 # (3) active model cycle (from cycle_stride).
-                                # Example names: stofs_2d_glo.t00z.fields.cwl.nc, stofs_2d_glo.t00z.points.cwl.nc
-                                # For sorting, we need just the model cycle (only one file per time series;
-                                # only one day per directory).
-                                # But to work with the sorting method used for other OFS,
-                                # we have to construct a string that looks like the other checkstrs.
                                 if af_name.endswith('.nc'):
                                     cyc = af_name.split('.')[1][1:3]
-                                    if cyc not in active_cycles:
+                                    if stofs_dir_dt is not None:
+                                        if not _is_forecast_b_cycle_selected(
+                                            stride_sched, stofs_dir_dt, cyc
+                                        ):
+                                            continue
+                                    elif cyc not in active_cycles:
                                         continue
                                     if (prop.ofsfiletype == 'fields') and ('fields' in af_name):
                                         files.append(af_name)

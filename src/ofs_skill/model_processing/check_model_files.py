@@ -227,7 +227,7 @@ def check_model_files(prop: Any, logger: Logger) -> None:
 
     # This first chunk handles the main skill assessment
     for cast in prop.whichcasts:
-        prop.whichcast = cast
+        prop.whichcast = cast.lower()
         # Directory params
         _conf = getattr(prop, 'config_file', None)
         dir_params = utils.Utils(_conf).read_config_section('directories', logger)
@@ -261,63 +261,68 @@ def check_model_files(prop: Any, logger: Logger) -> None:
         # using list_of_files.py
         startdatesave = prop.start_date_full
         enddatesave = prop.end_date_full
-        if 'T' in prop.start_date_full and 'Z' in prop.start_date_full:
-            prop.start_date_full = prop.start_date_full.replace('-', '')
-            prop.end_date_full = prop.end_date_full.replace('-', '')
-            prop.start_date_full = prop.start_date_full.replace('Z', '')
-            prop.end_date_full = prop.end_date_full.replace('Z', '')
-            prop.start_date_full = prop.start_date_full.replace('T', '-')
-            prop.end_date_full = prop.end_date_full.replace('T', '-')
         try:
-            prop.startdate = (datetime.strptime(
-                prop.start_date_full.split('-')[0], '%Y%m%d')).strftime(
-                '%Y%m%d') + '00'
-            prop.enddate = (datetime.strptime(
-                prop.end_date_full.split('-')[0], '%Y%m%d')).strftime(
-                '%Y%m%d') + '23'
-        except ValueError as e_x:
-            logger.error(f'Date format problem in check_model_files: {e_x}')
-            logger.error('Unable to check if model files are present.')
-            return
+            if 'T' in prop.start_date_full and 'Z' in prop.start_date_full:
+                prop.start_date_full = prop.start_date_full.replace('-', '')
+                prop.end_date_full = prop.end_date_full.replace('-', '')
+                prop.start_date_full = prop.start_date_full.replace('Z', '')
+                prop.end_date_full = prop.end_date_full.replace('Z', '')
+                prop.start_date_full = prop.start_date_full.replace('T', '-')
+                prop.end_date_full = prop.end_date_full.replace('T', '-')
+            try:
+                prop.startdate = (datetime.strptime(
+                    prop.start_date_full.split('-')[0], '%Y%m%d')).strftime(
+                    '%Y%m%d') + '00'
+                prop.enddate = (datetime.strptime(
+                    prop.end_date_full.split('-')[0], '%Y%m%d')).strftime(
+                    '%Y%m%d') + '23'
+            except ValueError as e_x:
+                logger.error(f'Date format problem in check_model_files: {e_x}')
+                logger.error('Unable to check if model files are present.')
+                return
 
-        netcdf_dir = dir_params.get('netcdf_dir_stofs', dir_params['netcdf_dir']) if 'stofs' in prop.ofs else dir_params['netcdf_dir']
+            netcdf_dir = dir_params.get('netcdf_dir_stofs', dir_params['netcdf_dir']) if 'stofs' in prop.ofs else dir_params['netcdf_dir']
 
-        prop.model_path = os.path.join(
-            dir_params['model_historical_dir'],
-            prop.ofs,
-            netcdf_dir
-        )
+            prop.model_path = os.path.join(
+                dir_params['model_historical_dir'],
+                prop.ofs,
+                netcdf_dir
+            )
 
-        prop.model_path = Path(prop.model_path).as_posix()
+            prop.model_path = Path(prop.model_path).as_posix()
 
-        dir_list = list_of_dir(prop, logger)
-        try:
-            file_actual_path_list = list_of_files(prop, dir_list, logger)
-        except Exception as e_x:
-            logger.error('Error in list_of_files: %s! '
-                         'Unable to check if model files are present.', e_x)
-            return
+            dir_list = list_of_dir(prop, logger)
+            try:
+                file_actual_path_list = list_of_files(prop, dir_list, logger)
+            except Exception as e_x:
+                logger.error('Error in list_of_files: %s! '
+                             'Unable to check if model files are present.', e_x)
+                return
 
-        if len(file_actual_path_list) == 0:
-            logger.error('No model output files! Exiting...')
-            raise SystemExit(1)
+            if len(file_actual_path_list) == 0:
+                logger.error('No model output files! Exiting...')
+                raise SystemExit(1)
 
-        file_actual = []
-        file_actual.append([i.split('/')[-1] for i in file_actual_path_list])
+            file_actual = []
+            file_actual.append([i.split('/')[-1] for i in file_actual_path_list])
 
-        # Now cross-check wish_list and actual_list. If files are missing,
-        # display missing files in log.
-        if list(set(file_wish[0]).difference(file_actual[0])):
-            missing_files = list(set(file_wish[0]) -
-                                 set(file_actual[0]))
-            logger.warning('Oops, you are missing model files! The missing '
-                         'files are: \n{}'.format('\n'.join(map(
-                                                    str, missing_files))))
-            logger.warning('Continuing despite missing local files - S3 fallback '
-                      'will attempt to retrieve them during processing.')
+            # Now cross-check wish_list and actual_list. If files are missing,
+            # display missing files in log.
+            if list(set(file_wish[0]).difference(file_actual[0])):
+                missing_files = sorted(
+                    set(file_wish[0]) - set(file_actual[0])
+                )
+                logger.warning('Oops, you are missing model files! The missing '
+                             'files are: \n{}'.format('\n'.join(map(
+                                                        str, missing_files))))
+                logger.warning('Continuing despite missing local files - S3 fallback '
+                          'will attempt to retrieve them during processing.')
 
-        else:
-            logger.info('Located all necessary model files for %s!', cast)
-            # Reset dates before returning
+            else:
+                logger.info('Located all necessary model files for %s!', cast)
+        finally:
+            # Always restore ISO dates even when files are missing or an early
+            # return fires, so subsequent casts and downstream manifest checks
+            # do not see mutated YYYYMMDD-HH:MM:SS dates.
             prop.start_date_full = startdatesave
             prop.end_date_full = enddatesave

@@ -21,6 +21,8 @@ import numpy as np
 
 from ofs_skill.model_processing import get_fcst_cycle, model_properties
 from ofs_skill.model_processing.list_of_files import (
+    _is_forecast_b_cycle_selected,
+    _resolve_forecast_b_schedule,
     get_nodd_prefix_map,
     swap_path_prefix,
 )
@@ -104,24 +106,13 @@ def parameter_validation(argu_list, logger):
         sys.exit(-1)
 
 
-def get_ofs_cycle(prop, logger):
-    '''
-    Returns strings of the model cycles, forecast horizons, and forecast/
-    nowcast hours for a given OFS. These are used to build file names for URL
-    retrieval.
-    '''
+def _get_ofs_cycle_and_schedule(prop, logger):
+    """Return ``(fcstcycles, hrstrings, stride_sched)`` for ``prop``."""
     logger.info('Starting OFS cycle info retrieval...')
 
     hrstrings = None
+    stride_sched = None
 
-    # Need to know forecast cycle hours (e.g. 00Z) and forecast length (hours)
-    # Define forecast cycle hours for each OFS group
-    fcstlength, fcstcycles = get_fcst_cycle.get_fcst_hours(prop.ofs)
-
-    # Forecast cycles from int to str
-    fcstcycles = [f'{item:02}' for item in fcstcycles]
-
-    # Get hour strings & field file time step (dt)
     if prop.ofs in (
         'cbofs', 'ciofs', 'creofs', 'dbofs', 'sfbofs', 'tbofs',
         'leofs', 'lmhofs', 'loofs', 'loofs2', 'lsofs', 'sscofs', 'secofs'
@@ -131,8 +122,10 @@ def get_ofs_cycle(prop, logger):
         d_t = 12
     else:
         d_t = 3
+
     if prop.whichcast == 'forecast_a':
-        # Select one forecast cycle for forecast_a
+        fcstlength, raw_cycles = get_fcst_cycle.get_fcst_hours(prop.ofs)
+        fcstcycles = [f'{item:02}' for item in raw_cycles]
         if prop.forecast_hr[:-1] in fcstcycles:
             fcstcycles = [str(prop.forecast_hr[:-1]).zfill(2)]
         else:
@@ -140,13 +133,31 @@ def get_ofs_cycle(prop, logger):
                 f'Model cycle incorrect for forecast_a and {prop.ofs}!',
             )
             sys.exit(-1)
-        hrstrings = np.linspace(d_t, fcstlength, int(fcstlength/d_t)).\
-            astype(int).astype(str)
-    elif prop.whichcast in ['nowcast', 'forecast_b', 'hindcast']:
-        hrstrings = np.linspace(
-            d_t, int(24/len(fcstcycles)),
-            int(24/len(fcstcycles)/d_t),
-        ).astype(int).astype(str)
+        hrstrings = np.arange(d_t, fcstlength + 1, d_t).astype(str)
+    elif prop.whichcast == 'forecast_b':
+        stride_sched = _resolve_forecast_b_schedule(prop, logger, log_selection=True)
+        fcstcycles = stride_sched['active_cycle_strs']
+        cycle_span_hrs = stride_sched['cycle_span_hrs']
+        hrstrings = np.arange(d_t, cycle_span_hrs + 1, d_t).astype(str)
+    elif prop.whichcast in ['nowcast', 'hindcast']:
+        _fcstlength, raw_cycles = get_fcst_cycle.get_fcst_hours(prop.ofs)
+        fcstcycles = [f'{item:02}' for item in raw_cycles]
+        span_hrs = int(24 / len(fcstcycles))
+        hrstrings = np.arange(d_t, span_hrs + 1, d_t).astype(str)
+    else:
+        _fcstlength, raw_cycles = get_fcst_cycle.get_fcst_hours(prop.ofs)
+        fcstcycles = [f'{item:02}' for item in raw_cycles]
+
+    return fcstcycles, hrstrings, stride_sched
+
+
+def get_ofs_cycle(prop, logger):
+    '''
+    Returns strings of the model cycles, forecast horizons, and forecast/
+    nowcast hours for a given OFS. These are used to build file names for URL
+    retrieval.
+    '''
+    fcstcycles, hrstrings, _sched = _get_ofs_cycle_and_schedule(prop, logger)
     return fcstcycles, hrstrings
 
 # pylint: disable-next=too-many-arguments
@@ -277,8 +288,17 @@ def make_file_list(prop, dates, dir_list, logger):
     depending on file type (fields vs stations), OFS, and whichcast (nowcast,
     forecast_a, forecast_b)
     '''
-    # First get cycle & forecast horizon info for the OFS
-    fcstcycles, hrstrings = get_ofs_cycle(prop, logger)
+    # First get cycle, forecast horizon, and stride schedule for the OFS
+    fcstcycles, hrstrings, stride_sched = _get_ofs_cycle_and_schedule(prop, logger)
+
+    def _cycles_for_date(date_str_mdy):
+        if prop.whichcast != 'forecast_b' or stride_sched is None:
+            return fcstcycles
+        date_dt = datetime.strptime(date_str_mdy, '%m/%d/%y')
+        return [
+            c for c in fcstcycles
+            if _is_forecast_b_cycle_selected(stride_sched, date_dt, c)
+        ]
 
     # Date that file names change on the NODD
     datechange = datetime.strptime('09/01/2024', '%m/%d/%Y')
@@ -310,8 +330,11 @@ def make_file_list(prop, dates, dir_list, logger):
         if prop.ofsfiletype == 'fields':
             if prop.ofs in ('stofs_3d_atl', 'stofs_3d_pac'):
                 for i, datei in enumerate(dates):
+                    day_cycles = _cycles_for_date(datei)
+                    if not day_cycles:
+                        continue
                     datei = datetime.strptime(datei, '%m/%d/%y').strftime('%Y%m%d')
-                    for cycle in fcstcycles:
+                    for cycle in day_cycles:
                         for hrstring in hrstrings:
                             hrstring = hrstring.zfill(3)
                             hrstring0 = str(int(hrstring)-11).zfill(3)
@@ -332,7 +355,8 @@ def make_file_list(prop, dates, dir_list, logger):
                                 file_list.append(file_name)
             elif prop.ofs == 'stofs_2d_glo':
                 for i, datei in enumerate(dates):
-                    for cycle in fcstcycles:
+                    day_cycles = _cycles_for_date(datei)
+                    for cycle in day_cycles:
                         # For now we're just doing the combined water level ("cwl").
                         # Warnings and errors elsewhere should handle requests for
                         # other variables.
@@ -342,8 +366,11 @@ def make_file_list(prop, dates, dir_list, logger):
                         )
             else:
                 for i, datei in enumerate(dates):
+                    day_cycles = _cycles_for_date(datei)
+                    if not day_cycles:
+                        continue
                     datei = datetime.strptime(datei, '%m/%d/%y').strftime('%Y%m%d')
-                    for cycle in fcstcycles:
+                    for cycle in day_cycles:
                         for hrstring in hrstrings:
                             hrstring = hrstring.zfill(3)
                             if datetime.strptime(datei, '%Y%m%d') < datechange:
@@ -362,7 +389,8 @@ def make_file_list(prop, dates, dir_list, logger):
         elif prop.ofsfiletype == 'stations':
             if prop.ofs in ('stofs_3d_atl', 'stofs_3d_pac'):
                 for i, datei in enumerate(dates):
-                    for cycle in fcstcycles:
+                    day_cycles = _cycles_for_date(datei)
+                    for cycle in day_cycles:
                         file_name = (
                             f'{prop.ofs}.t{cycle}z.{STOFS_3D_POINTS_FILENAME}'
                         )
@@ -371,7 +399,8 @@ def make_file_list(prop, dates, dir_list, logger):
                         )
             elif prop.ofs == 'stofs_2d_glo':
                 for i, datei in enumerate(dates):
-                    for cycle in fcstcycles:
+                    day_cycles = _cycles_for_date(datei)
+                    for cycle in day_cycles:
                         # For now we're just doing the combined water level ("cwl").
                         # Note that this is bias corrected for station files.
                         file_name = f'{prop.ofs}.t{cycle}z.points.cwl.nc'
@@ -380,8 +409,11 @@ def make_file_list(prop, dates, dir_list, logger):
                         )
             else:
                 for i, datei in enumerate(dates):
+                    day_cycles = _cycles_for_date(datei)
+                    if not day_cycles:
+                        continue
                     datei = datetime.strptime(datei, '%m/%d/%y').strftime('%Y%m%d')
-                    for cycle in fcstcycles:
+                    for cycle in day_cycles:
                         if datetime.strptime(datei, '%Y%m%d') < datechange:
                             file_name = f'nos.{prop.ofs}.stations.forecast.' \
                                 f'{datei}.t{cycle}z.nc'
@@ -935,6 +967,23 @@ if __name__ == '__main__':
         'the run is logged here; the extraction and observation stages honor '
         'it via create_1dplot.py.')
     parser.add_argument(
+        '-cs',
+        '--Cycle_Stride',
+        required=False,
+        default=None,
+        help="Optional forecast_b cycle stride override (e.g. '1', '2', '4', "
+        "or 'max'). Defaults to cycle_stride in [settings] of conf/ofs_dps.conf.",
+    )
+    parser.add_argument(
+        '-css',
+        '--Cycle_Stride_Start',
+        required=False,
+        default=None,
+        help="Optional forecast_b starting cycle (e.g. 'auto', '00z', '06z', "
+        "'12z', '18z'). Defaults to cycle_stride_start in [settings] of "
+        "conf/ofs_dps.conf ('auto' picks the cycle closest to -s).",
+    )
+    parser.add_argument(
         '-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')
 
@@ -944,6 +993,8 @@ if __name__ == '__main__':
     prop1.ofs = args.OFS.lower()
     prop1.path = args.Path
     prop1.config_file = args.config
+    prop1.cycle_stride = args.Cycle_Stride
+    prop1.cycle_stride_start = args.Cycle_Stride_Start
     prop1.start_date_full = args.StartDate_full
     prop1.end_date_full = args.EndDate_full
     prop1.whichcast = args.Whichcast.lower()

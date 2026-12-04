@@ -112,6 +112,9 @@ class ModelProperties:
         self.horizon_extra_plots: Any = False
         self.var_list: Any = ''
         self.filecheck: Any = ''
+        self.cycle_stride: Any = ''
+        self.cycle_stride_start: Any = ''
+
         # Extension attrs set dynamically by various CLI entrypoints.
         self.currents_bins_csv: Any = None
         self.filepath: Any = ''

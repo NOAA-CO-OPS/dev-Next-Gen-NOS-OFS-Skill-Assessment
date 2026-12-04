@@ -90,6 +90,7 @@ from ofs_skill.model_processing import (
     read_vdatum_from_bucket,
     validate_secofs_local_vdatum,
 )
+from ofs_skill.model_processing.list_of_files import get_forecast_b_manifest_extra
 from ofs_skill.obs_retrieval import parse_arguments_to_list, utils
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 from ofs_skill.obs_retrieval.utils import get_parallel_config
@@ -816,7 +817,7 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
                 if current_cast == 'forecast_a':
                     pair_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
                 elif current_cast == 'forecast_b':
-                    pair_extra['cycle_stride'] = _get_cycle_stride_sig(prop, logger)
+                    pair_extra.update(get_forecast_b_manifest_extra(prop, logger))
                 pair_sig = cache_manifest.run_signature(
                     prop,
                     variable=_NAME_TO_VARIABLE.get(var_info[1], var_info[1]),
@@ -1244,10 +1245,9 @@ def create_1dplot(prop, logger):
         vdatums = read_vdatum_from_bucket(prop, logger)
         if isinstance(vdatums, int) and vdatums == -9990:
             logger.error(
-                'Neither S3 nor local fallback vdatum file could be loaded for %s! '
-                'Datum conversions cannot proceed. Abort!', prop.ofs
+                'Failure checking for datum netcdf file on the NODD S3 '
+                'bucket! Datum conversions may fail. Continuing...'
             )
-            sys.exit(-1)
 
         try:
             if 'l' not in prop.ofs[0]:
@@ -1263,11 +1263,6 @@ def create_1dplot(prop, logger):
             else:
                 logger.warning('Datum %s is NOT available for %s! Switching to IGLD...', prop.datum, prop.ofs)
                 prop.datum = 'IGLD85'
-        else:
-            logger.error(
-                'Failure checking for datum netcdf file on the NODD S3 '
-                'bucket! Datum conversions may fail. Continuing...'
-            )
 
     # PROJ vertical-datum grid preflight (issues #127, #216, #295).
     # Proves this host can build a vertical datum pipeline before the run
@@ -1551,8 +1546,8 @@ def create_1dplot(prop, logger):
                             prop, 'forecast_hr', None
                         )
                     elif c_low == 'forecast_b':
-                        pair_extra['cycle_stride'] = _get_cycle_stride_sig(
-                            prop, logger
+                        pair_extra.update(
+                            get_forecast_b_manifest_extra(prop, logger)
                         )
                     pair_sig = cache_manifest.run_signature(
                         prop, variable=variable, extra=pair_extra
@@ -1684,6 +1679,8 @@ def _run_pipeline(run_args):
     prop1.continue_run = getattr(run_args, 'Continue_Run', False)
     prop1.continue_overlap_hours = getattr(
         run_args, 'Continue_Overlap', DEFAULT_CONTINUE_OVERLAP_HOURS)
+    prop1.cycle_stride = getattr(run_args, 'Cycle_Stride', None)
+    prop1.cycle_stride_start = getattr(run_args, 'Cycle_Stride_Start', None)
 
     # This can only be changed if directly running get_node_ofs.py!
     prop1.user_input_location = False
@@ -1838,6 +1835,23 @@ def main(argv=None):
         'before the seam, so late provider QC revisions replace what is on '
         f'disk (default: {DEFAULT_CONTINUE_OVERLAP_HOURS:g}). Used with '
         '--Continue_Run only.')
+    parser.add_argument(
+        '-cs',
+        '--Cycle_Stride',
+        required=False,
+        default=None,
+        help="Optional forecast_b cycle stride override (e.g. '1', '2', '4', "
+        "or 'max'). Defaults to cycle_stride in [settings] of conf/ofs_dps.conf.",
+    )
+    parser.add_argument(
+        '-css',
+        '--Cycle_Stride_Start',
+        required=False,
+        default=None,
+        help="Optional forecast_b starting cycle (e.g. 'auto', '00z', '06z', "
+        "'12z', '18z'). Defaults to cycle_stride_start in [settings] of "
+        "conf/ofs_dps.conf ('auto' picks the cycle closest to -s).",
+    )
     parser.add_argument(
         '-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')

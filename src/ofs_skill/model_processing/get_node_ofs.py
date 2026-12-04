@@ -32,7 +32,8 @@ from ofs_skill.model_processing.get_datum_offset import (
 )
 from ofs_skill.model_processing.intake_scisa import intake_model
 from ofs_skill.model_processing.list_of_files import (
-    _get_active_cycles,
+    _resolve_forecast_b_schedule,
+    get_forecast_b_manifest_extra,
     list_of_dir,
 )
 from ofs_skill.model_processing.list_of_files import list_of_files as list_of_files_func
@@ -1997,15 +1998,18 @@ def _compute_chunk_size(prop, conf_settings, logger) -> int:
         )
         chunk_days = _DEFAULT_CHUNK_DAYS
 
-    active_cycles, cycle_span_hrs, day_stride, fcstlength = _get_active_cycles(
-        prop, logger
-    )
+    sched = _resolve_forecast_b_schedule(prop, logger, log_selection=False)
+    active_cycles = sched['active_cycle_strs']
+    cycle_span_hrs = sched['cycle_span_hrs']
+    fcstlength = sched['fcstlength']
     if prop.whichcast == 'forecast_a':
         cycles_per_day = 1.0
     elif prop.whichcast == 'hindcast':
         cycles_per_day = 1.0
+    elif prop.whichcast == 'forecast_b':
+        cycles_per_day = len(sched['fcstcycles']) / max(1, sched['cycle_step'])
     else:
-        cycles_per_day = len(active_cycles) / max(1, day_stride)
+        cycles_per_day = float(len(active_cycles))
 
     group_align = 1
     if prop.ofsfiletype == 'stations':
@@ -2072,19 +2076,8 @@ def _get_cycle_stride_sig(prop, logger, refresh=False) -> str:
         cached = getattr(prop, '_cycle_stride_sig', None)
         if cached is not None:
             return cached
-    _conf = getattr(prop, 'config_file', None)
-    try:
-        conf_settings = utils.Utils(_conf).read_config_section('settings', logger)
-        raw_stride = str(conf_settings.get('cycle_stride', '1')).strip().lower()
-    except Exception:
-        raw_stride = '1'
-    if raw_stride == 'max':
-        sig = 'max'
-    else:
-        try:
-            sig = str(max(1, int(raw_stride)))
-        except ValueError:
-            sig = '1'
+    sched = _resolve_forecast_b_schedule(prop, logger, log_selection=False)
+    sig = sched['stride_sig']
     try:
         prop._cycle_stride_sig = sig
     except Exception:
@@ -2551,8 +2544,8 @@ def get_node_ofs(prop, logger, model_dataset=None):
                     if prop_local.whichcast == 'forecast_a':
                         prd_extra['forecast_hr'] = prop_local.forecast_hr
                     elif prop_local.whichcast == 'forecast_b':
-                        prd_extra['cycle_stride'] = _get_cycle_stride_sig(
-                            prop_local, logger
+                        prd_extra.update(
+                            get_forecast_b_manifest_extra(prop_local, logger)
                         )
 
                     if (prop_local.whichcast == 'forecast_a' and
