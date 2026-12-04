@@ -52,6 +52,15 @@ jobs:
           find data -name "inventory_all_ice_*.csv" -exec cp {} output_daily/ \;
           rm -rf data/visuals/om_files_ice/*
 
+          # Inject single assessed date into Daily KPI JSON
+          python -c "
+          import json, pathlib
+          p = pathlib.Path('output_daily/kpis_nowcast.json')
+          data = json.loads(p.read_text()) if p.exists() else {'csi': '--', 'rmse': '--', 'obs_ice': '--', 'mod_ice': '--', 'clim_ice': '--'}
+          data['date_range'] = '$DAILY_START'
+          p.write_text(json.dumps(data, indent=2))
+          "
+
       - name: Restore Weekly and Seasonal Data (Daily Runs)
         if: github.event.schedule != '0 2 * * 1'
         uses: actions/cache/restore@v4
@@ -85,6 +94,14 @@ jobs:
           cp -r data/visuals/visual_ice_time_series/* output_weekly/
           find data -name "inventory_all_ice_*.csv" -exec cp {} output_weekly/ \;
           rm -rf data/visuals/om_files_ice/*
+          # Inject weekly date range into Weekly KPI JSON
+          python -c "
+          import json, pathlib
+          p = pathlib.Path('output_weekly/kpis_nowcast.json')
+          data = json.loads(p.read_text()) if p.exists() else {'csi': '--', 'rmse': '--', 'obs_ice': '--', 'mod_ice': '--', 'clim_ice': '--'}
+          data['date_range'] = '$WEEKLY_START to $END_DATE'
+          p.write_text(json.dumps(data, indent=2))
+          "
 
       - name: Calculate Season-to-Date & Run Season Scenario
         if: github.event.schedule == '0 2 * * 1'
@@ -107,6 +124,15 @@ jobs:
           cp -r data/visuals/visual_ice_stats/* output_season/
           cp -r data/visuals/visual_ice_time_series/* output_season/
           find data -name "inventory_all_ice_*.csv" -exec cp {} output_season/ \;
+
+          # Inject season-to-date range into Season KPI JSON
+          python -c "
+          import json, pathlib
+          p = pathlib.Path('output_season/kpis_nowcast.json')
+          data = json.loads(p.read_text()) if p.exists() else {'csi': '--', 'rmse': '--', 'obs_ice': '--', 'mod_ice': '--', 'clim_ice': '--'}
+          data['date_range'] = '$SEASON_START to $END_DATE'
+          p.write_text(json.dumps(data, indent=2))
+          "
 
       - name: Save Weekly and Seasonal Data Cache
         if: github.event.schedule == '0 2 * * 1'

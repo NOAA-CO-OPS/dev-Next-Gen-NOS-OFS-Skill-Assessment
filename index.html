@@ -80,9 +80,23 @@
         /* Hierarchy styling: Timeframe (Blocky, Cerulean) */
         #timeframe-controls .nav-btn {
             border-radius: 8px;
-            text-transform: uppercase;
             letter-spacing: 0.5px;
             font-size: 13px;
+            display: inline-flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 3px;
+            padding: 8px 22px;
+        }
+        #timeframe-controls .nav-btn .btn-title {
+            text-transform: uppercase;
+        }
+        #timeframe-controls .nav-btn .btn-date {
+            font-size: 11px;
+            font-weight: 400;
+            letter-spacing: 0;
+            text-transform: none;
+            opacity: 0.85;
         }
 
         /* Hierarchy styling: Lake/OFS (Pill, Navy) */
@@ -344,15 +358,26 @@
         <img src="noaa_logo.png" alt="NOAA Logo" style="height: 60px; width: auto; border-radius: 0; cursor: default;">
         <h1 style="margin: 0;">Great Lakes OFS Ice Skill Assessment</h1>
     </div>
-    <div class="timestamp">Last Updated: {{TIMESTAMP}}</div>
+    <div class="timestamp">
+    Last Updated: {{TIMESTAMP}}
+    </div>
 
     <!-- Sticky Navigation Wrapper -->
     <div class="sticky-nav">
         <!-- Timeframe Controls -->
         <div class="nav-row" id="timeframe-controls">
-            <button class="nav-btn" data-time="daily" onclick="setTimeframe('daily')">Daily</button>
-            <button class="nav-btn active" data-time="weekly" onclick="setTimeframe('weekly')">Weekly</button>
-            <button class="nav-btn" data-time="season" onclick="setTimeframe('season')">Season-to-Date</button>
+            <button class="nav-btn" data-time="daily" onclick="setTimeframe('daily')">
+                <span class="btn-title">Daily</span>
+                <span class="btn-date" id="btn-date-daily">--</span>
+            </button>
+            <button class="nav-btn active" data-time="weekly" onclick="setTimeframe('weekly')">
+                <span class="btn-title">Weekly</span>
+                <span class="btn-date" id="btn-date-weekly">--</span>
+            </button>
+            <button class="nav-btn" data-time="season" onclick="setTimeframe('season')">
+                <span class="btn-title">Season-to-Date</span>
+                <span class="btn-date" id="btn-date-season">--</span>
+            </button>
         </div>
 
         <!-- Lake Controls -->
@@ -690,6 +715,68 @@
                     .catch(error => console.log('Interactive map data note:', error));
             });
         }
+        // Converts raw ISO dates/ranges into compact "Feb 1 – Feb 8, 2026" or "Feb 8, 2026"
+        function formatDateRange(rawStr) {
+            if (!rawStr) return '';
+
+            // Match one or two YYYY-MM-DD dates anywhere in the string
+            const matches = rawStr.match(/\d{4}-\d{2}-\d{2}/g);
+            if (!matches) return rawStr; // Already human-formatted, return as-is
+
+            const parseUTC = (ymd) => {
+                const [y, m, d] = ymd.split('-').map(Number);
+                return new Date(Date.UTC(y, m - 1, d));
+            };
+
+            const fmtShort = new Intl.DateTimeFormat('en-US', {
+                month: 'short',
+                day: 'numeric',
+                timeZone: 'UTC'
+            });
+            const fmtFull = new Intl.DateTimeFormat('en-US', {
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric',
+                timeZone: 'UTC'
+            });
+
+            const start = parseUTC(matches[0]);
+
+            // Single date (or identical start & end dates) -> "Feb 8, 2026"
+            if (matches.length === 1 || matches[0] === matches[1]) {
+                return fmtFull.format(start);
+            }
+
+            const end = parseUTC(matches[1]);
+
+            // Same calendar year -> "Feb 1 – Feb 8, 2026"
+            if (start.getUTCFullYear() === end.getUTCFullYear()) {
+                return `${fmtShort.format(start)} – ${fmtFull.format(end)}`;
+            }
+
+            // Cross-year season -> "Dec 1, 2025 – Feb 8, 2026"
+            return `${fmtFull.format(start)} – ${fmtFull.format(end)}`;
+        }
+
+        function loadButtonDates() {
+            ['daily', 'weekly', 'season'].forEach(tf => {
+                fetch(`${tf}/kpis_nowcast.json?t=${new Date().getTime()}`)
+                    .then(response => {
+                        if (!response.ok) throw new Error(`Missing KPI JSON for ${tf}`);
+                        return response.json();
+                    })
+                    .then(data => {
+                        const dateEl = document.getElementById(`btn-date-${tf}`);
+                        if (dateEl) {
+                            dateEl.innerText = data.date_range ? formatDateRange(data.date_range) : '--';
+                        }
+                    })
+                    .catch(() => {
+                        const dateEl = document.getElementById(`btn-date-${tf}`);
+                        if (dateEl) dateEl.innerText = '--';
+                    });
+            });
+        }
 
         function renderDashboard() {
             const viewAll = document.getElementById('view-all');
@@ -700,7 +787,7 @@
                 viewAll.classList.add('active');
 
                 // Fetch and populate KPI data
-                fetch(`${currentTimeframe}/kpis_nowcast.json`)
+                fetch(`${currentTimeframe}/kpis_nowcast.json?t=${new Date().getTime()}`)
                     .then(response => response.json())
                     .then(data => {
                         document.getElementById('kpi-csi').innerText = data.csi;
@@ -709,11 +796,11 @@
                         document.getElementById('kpi-mod-ice').innerText = data.mod_ice;
                         document.getElementById('kpi-clim-ice').innerText = data.clim_ice;
 
-                        // Populate the summary table header date range
-                        if(data.date_range) {
-                            document.getElementById('summary-date-range').innerText = `(${data.date_range})`;
+                        // Populate the summary table header date range with matching formatting
+                        if (data.date_range) {
+                            document.getElementById('summary-date-range').innerText = `(${formatDateRange(data.date_range)})`;
                         } else {
-                            document.getElementById('summary-date-range').innerText = "";
+                            document.getElementById('summary-date-range').innerText = '';
                         }
                     })
                     .catch(error => console.error('Error loading KPIs:', error));
@@ -784,6 +871,7 @@
         }
 
         // Initial setup
+        loadButtonDates();
         updateUI();
         renderDashboard();
         loadStationMap();
