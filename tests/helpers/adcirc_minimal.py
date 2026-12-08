@@ -1,6 +1,6 @@
 """Shared STOFS-2D-Global (ADCIRC) synthetic fields helpers for ctl-writer tests.
 
-The dataset mirrors docs/adcirc_fields_file_notes.md: ``x``/``y`` are
+The dataset mirrors a real STOFS-2D-Global fields file: ``x``/``y`` are
 ``(node,)`` float64 in -180..180, ``zeta`` is ``(time, node)`` float32 at
 hourly steps with dry values stored as exactly -99999.0 (no ``_FillValue``
 attribute, no NaN), and ``depth`` is ``(node,)``.
