@@ -10,12 +10,15 @@ from typing import Any
 
 # Attributes excluded from deepcopy. ``_cached_model`` holds the loaded
 # xarray model dataset (a dask graph referencing hundreds of backing
-# files); deep-copying it is expensive and no consumer needs a private
-# copy — every access goes through ``getattr(..., None)`` and treats a
-# missing attribute as a cache miss. Without this guard, the per-station
-# ``copy.deepcopy(prop)`` in the plotting fan-out duplicated the whole
-# dataset twice per station.
-_DEEPCOPY_SKIP_ATTRS = frozenset({'_cached_model', '_cached_model_key'})
+# files) and ``_horizon_accumulator`` holds per-cycle DataFrames across
+# forecast-horizon runs; deep-copying either is expensive and callers
+# that share ``_horizon_accumulator`` across worker threads re-attach
+# the outer reference explicitly after ``copy.deepcopy(prop)``.
+_DEEPCOPY_SKIP_ATTRS = frozenset({
+    '_cached_model',
+    '_cached_model_key',
+    '_horizon_accumulator',
+})
 
 
 class ModelProperties:
@@ -110,6 +113,7 @@ class ModelProperties:
         self.user_input_location: Any = ''
         self.horizonskill: Any = ''
         self.horizon_extra_plots: Any = False
+        self._horizon_accumulator: Any = None
         self.var_list: Any = ''
         self.filecheck: Any = ''
         # Extension attrs set dynamically by various CLI entrypoints.
@@ -152,12 +156,12 @@ class ModelProperties:
         return f"ModelProperties(ofs='{self.ofs}', datum='{self.datum}')"
 
     def __deepcopy__(self, memo):
-        """Deep-copy all attributes except the cached model dataset.
+        """Deep-copy all attributes except skipped runtime caches/accumulators.
 
-        Copies come back without ``_cached_model`` / ``_cached_model_key``;
-        consumers read those via ``getattr(..., None)`` and treat their
-        absence as a cache miss, so behavior is unchanged apart from the
-        copy no longer dragging a full dask graph along.
+        Copies come back without ``_cached_model``, ``_cached_model_key``, or
+        ``_horizon_accumulator``; consumers read those via ``getattr(..., None)``
+        (or explicitly re-share ``_horizon_accumulator`` across worker threads),
+        avoiding redundant copies of large dask graphs or accumulated frames.
         """
         cls = self.__class__
         clone = cls.__new__(cls)
