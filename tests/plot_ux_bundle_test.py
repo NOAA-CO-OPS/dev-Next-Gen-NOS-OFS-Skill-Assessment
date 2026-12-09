@@ -563,7 +563,7 @@ class TestNoDeprecatedTitleFontKeywords(unittest.TestCase):
             self.PATTERN.search("fig.update_layout(colorbar_titleside='right')")
         )
         self.assertIsNone(self.PATTERN.search("title_font_family='Open Sans',"))
-        self.assertIsNone(self.PATTERN.search("title_font=dict(size=16),"))
+        self.assertIsNone(self.PATTERN.search('title_font=dict(size=16),'))
         self.assertIsNone(self.PATTERN.search('subtitlefont_size=12,'))
 
 
