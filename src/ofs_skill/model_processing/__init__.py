@@ -10,6 +10,7 @@ Provides functionality for:
 - Model file validation
 - File listing and discovery
 - Model data intake and lazy loading
+- Model configuration change catalog
 """
 
 # Core classes (most commonly used)
@@ -57,6 +58,16 @@ from ofs_skill.model_processing.list_of_files import (
     dates_range,
     list_of_dir,
     list_of_files,
+)
+
+# Model configuration change catalog
+from ofs_skill.model_processing.model_config_changes import (
+    CATALOG_FILENAME,
+    CHANGE_TYPES,
+    ConfigChange,
+    ModelConfigCatalogError,
+    catalog_path,
+    load_model_config_changes,
 )
 from ofs_skill.model_processing.model_format_properties import ModelFormatProperties
 from ofs_skill.model_processing.model_properties import ModelProperties
@@ -112,6 +123,13 @@ __all__ = [
     'roms_nodes',
     'is_number',
     'validate_secofs_local_vdatum',
+    # Model configuration change catalog
+    'CATALOG_FILENAME',
+    'CHANGE_TYPES',
+    'ConfigChange',
+    'ModelConfigCatalogError',
+    'catalog_path',
+    'load_model_config_changes',
     # Model intake
     'intake_model',
     'fix_roms_uv',
