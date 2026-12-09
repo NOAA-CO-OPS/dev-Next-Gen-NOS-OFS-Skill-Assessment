@@ -763,27 +763,6 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
                 if remove_stale_artifact(
                         pair_file, prop.data_skill_1d_pair_path, logger):
                     deleted_stale = True
-            # Pair filenames do not encode the run window, so a file left
-            # over from an earlier run would be cropped to 0-1 points at
-            # plot time. Delete it and regenerate instead.
-            elif (os.path.isfile(pair_file)
-                    and (not created_this_run(pair_file) or current_cast not in getattr(prop, '_skill_ran_casts', set()))
-                    and run_window is not None
-                    and not covers_run_window(
-                        pair_file, run_window[0], run_window[1],
-                        logger=logger)):
-                logger.warning(
-                    'Paired dataset %s does not cover the run window '
-                    '%s to %s and is likely left over from an earlier '
-                    'run. Deleting it so it is regenerated.',
-                    pair_file, run_window[0], run_window[1])
-                if remove_stale_artifact(
-                        pair_file, prop.data_skill_1d_pair_path, logger):
-                    deleted_stale = True
-                cache_manifest.forget_artifact(pair_file, prop.data_skill_1d_pair_path, logger)
-            # Even a window-covering pair file may have been built under
-            # different datum/station-owner/bins parameters. The manifest
-            # catches that; delete and regenerate on a signature mismatch.
             elif os.path.isfile(pair_file):
                 if prop.start_date_full.find('T') == -1:
                     prop.start_date_full = prop.start_date_full_before
