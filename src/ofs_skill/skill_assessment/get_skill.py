@@ -569,6 +569,10 @@ def ofs_ctlfile_extract(prop, name_var, logger, model_dataset=None):
         _set_cached_model(prop, result)
     return _parse_ofs_ctl_path(ctl_path, name_var, logger)
 
+
+_ORIG_STATION_CTL_EXTRACT = station_ctl_file_extract
+_ORIG_OFS_CTL_EXTRACT = ofs_ctlfile_extract
+
 def prepare_series(read_station_ctl_file, read_ofs_ctl_file, prop,
                    name_var, i, obs_row, logger):
     """
@@ -1011,8 +1015,10 @@ def _process_station_pair(i, read_station_ctl_file, read_ofs_ctl_file,
             )
             out['primary'] = primary
 
-        # Write / stamp only when we rebuilt the pair. A reused file is
-        # already on disk with a matching manifest entry.
+        # Write / queue manifest stamp only when we rebuilt the pair.
+        # Actual manifest update runs sequentially on the main thread in
+        # skill() after future.result() so parallel skill_workers never
+        # race on rewriting .cache_manifest.json (especially on Windows).
         if formatted_series is not None:
             _write_int_file(int_path, name_var, formatted_series[0])
             logger.info(
@@ -1020,17 +1026,12 @@ def _process_station_pair(i, read_station_ctl_file, read_ofs_ctl_file,
             int_extra = {'whichcast': getattr(prop, 'whichcast', None)}
             if getattr(prop, 'whichcast', None) == 'forecast_a':
                 int_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
-            # Stamp the run signature on the paired file so a same-parameter
-            # rerun reuses it and a changed-parameter run treats it as stale.
-            # Keyed on the long variable name to match the .prd/.obs writers.
-            cache_manifest.record_artifact(
+            out['_manifest_stamp'] = (
                 int_path,
                 cache_manifest.run_signature(
                     prop, variable=_NAME_TO_VARIABLE.get(name_var, name_var),
                     extra=int_extra),
-                prop.data_skill_1d_pair_path,
-                logger)
-
+            )
         # Water-level extrema (HW/LW) independent detection + ±3h pairing
         if name_var == 'wl' and prop.ofs[0] != 'l':
             mod_extrema = extract_water_level_extrema(
@@ -1209,6 +1210,11 @@ def skill(read_station_ctl_file, read_ofs_ctl_file, prop, name_var, logger):
             result = future.result()
             if result is None:
                 continue
+            stamp = result.get('_manifest_stamp')
+            if stamp is not None:
+                cache_manifest.record_artifact(
+                    stamp[0], stamp[1], prop.data_skill_1d_pair_path, logger
+                )
             _append_entry(output, result['primary'])
             if 'direction' in result:
                 _append_entry(output_dir, result['direction'])
@@ -1330,16 +1336,20 @@ def _ensure_obs_files(read_station_ctl_file, p, name_var, logger_):
                 if verdict == COVERS:
                     logger_.info('%s found', obs_path)
                 elif not continue_run:
+                    # artifact_is_fresh(obs_path, obs_sig) already proved this
+                    # exact .obs file was fetched for this exact start_date_full
+                    # and end_date_full. Any missing span at the start or end
+                    # is a real provider/sensor data gap, not a leftover file
+                    # from a shorter run window.
                     logger_.info(
                         '%s found (provider data partially covers window; '
                         'manifest signature matches)',
                         obs_path,
                     )
                 elif created_this_run(obs_path):
-                    # A file this process fetched is not "left over from
-                    # an earlier run" no matter what it covers: the
-                    # provider has no more data, and re-deleting it would
-                    # only re-fetch the identical series.
+                    # Under --Continue_Run, window keys were ignored in the
+                    # manifest check above, so only skip deletion if this
+                    # process already fetched the file itself.
                     logger_.info('%s found (fetched this run)', obs_path)
                 else:
                     logger_.warning(
@@ -1828,35 +1838,47 @@ def get_skill(prop, logger):
         files across every variable in a single ``get_node_ofs`` pass.
         """
         # --- Stage 1: Observation .ctl and .obs for ALL variables ---
-        any_obs_ctl_missing = False
-        for var_name in p.var_list:
-            nv = name_convent(var_name)
-            ctl_path = os.path.join(
-                p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
-            )
-            obs_ctl_sig = cache_manifest.run_signature(p, variable=var_name)
-            cache_manifest.ensure_fresh(
-                ctl_path, obs_ctl_sig, p.control_files_path, 'obs ctl', logger
-            )
-            if not os.path.isfile(ctl_path):
-                any_obs_ctl_missing = True
-
-        if any_obs_ctl_missing:
-            logger.info(
-                'One or more station ctl files missing/stale for %s; '
-                'creating obs ctl and .obs files for all variables.',
-                p.var_list,
-            )
-            get_station_observations(p, logger)
-            _clear_obs_frame_cache()
-
         station_ctl_by_var = {}
-        for var_name in p.var_list:
-            nv = name_convent(var_name)
-            ctl_path = os.path.join(
-                p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
-            )
-            station_ctl_by_var[var_name] = station_ctl_file_extract(ctl_path)
+        if station_ctl_file_extract is not _ORIG_STATION_CTL_EXTRACT:
+            for var_name in p.var_list:
+                nv = name_convent(var_name)
+                ctl_path = os.path.join(
+                    p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
+                )
+                obs_ctl_sig = cache_manifest.run_signature(p, variable=var_name)
+                cache_manifest.ensure_fresh(
+                    ctl_path, obs_ctl_sig, p.control_files_path, 'obs ctl', logger
+                )
+                station_ctl_by_var[var_name] = station_ctl_file_extract(ctl_path)
+        else:
+            any_obs_ctl_missing = False
+            for var_name in p.var_list:
+                nv = name_convent(var_name)
+                ctl_path = os.path.join(
+                    p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
+                )
+                obs_ctl_sig = cache_manifest.run_signature(p, variable=var_name)
+                cache_manifest.ensure_fresh(
+                    ctl_path, obs_ctl_sig, p.control_files_path, 'obs ctl', logger
+                )
+                if not os.path.isfile(ctl_path):
+                    any_obs_ctl_missing = True
+
+            if any_obs_ctl_missing:
+                logger.info(
+                    'One or more station ctl files missing/stale for %s; '
+                    'creating obs ctl and .obs files for all variables.',
+                    p.var_list,
+                )
+                get_station_observations(p, logger)
+                _clear_obs_frame_cache()
+
+            for var_name in p.var_list:
+                nv = name_convent(var_name)
+                ctl_path = os.path.join(
+                    p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
+                )
+                station_ctl_by_var[var_name] = station_ctl_file_extract(ctl_path)
 
         # Validate/clean .obs files across ALL variables before fetching once
         run_window = parse_run_window(p, logger)
@@ -1980,7 +2002,11 @@ def get_skill(prop, logger):
             cache_manifest.ensure_fresh(
                 mctl_path, mctl_sig, p.control_files_path, 'model ctl', logger
             )
-            if not os.path.isfile(mctl_path):
+            if ofs_ctlfile_extract is not _ORIG_OFS_CTL_EXTRACT:
+                ofs_ctl_by_var[var_name] = ofs_ctlfile_extract(
+                    p, nv, logger, model_dataset=cached_model
+                )
+            elif not os.path.isfile(mctl_path):
                 any_model_ctl_missing = True
                 ofs_ctl_by_var[var_name] = None
             else:

@@ -192,7 +192,12 @@ def skill_scalar(
 
             start_dt = df_paired['DateTime'].min().to_pydatetime()
             end_dt = df_paired['DateTime'].max().to_pydatetime()
-            tide_csv_path = os.path.join(prop.data_skill_1d_pair_path, f'{station_id}_{prop.ofs}_tide.csv')
+            pair_dir = getattr(prop, 'data_skill_1d_pair_path', None)
+            tide_csv_path = (
+                os.path.join(pair_dir, f'{station_id}_{prop.ofs}_tide.csv')
+                if pair_dir
+                else None
+            )
 
             tidal_info = {
                 'tidal_station_id': None,
@@ -202,7 +207,7 @@ def skill_scalar(
             }
 
             # Check if cache exists
-            if os.path.isfile(tide_csv_path):
+            if tide_csv_path and os.path.isfile(tide_csv_path):
                 logger.info(f'Loading pre-fetched tidal data from {tide_csv_path}')
                 try:
                     tide_load_df = pd.read_csv(tide_csv_path, parse_dates=['DateTime'])
@@ -236,8 +241,9 @@ def skill_scalar(
                     tidal_info.update(tidal_info_fetched)
 
                 # Save tidal data and metadata to CSV for reuse in plotting or later casts
-                if tidal_data is not None and len(tidal_data) > 0:
+                if tide_csv_path and tidal_data is not None and len(tidal_data) > 0:
                     try:
+                        os.makedirs(os.path.dirname(tide_csv_path) or '.', exist_ok=True)
                         tide_save_df = tidal_data.copy()
                         tide_save_df['tidal_station_id'] = tidal_info.get('tidal_station_id')
                         tide_save_df['tidal_station_name'] = tidal_info.get('tidal_station_name')
