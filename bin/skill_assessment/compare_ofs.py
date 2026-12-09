@@ -133,14 +133,17 @@ def generate_comparisons(
     whichcasts,
     home_path,
     datum,
-    _start_date,
-    _end_date,
+    start_date,
+    end_date,
     filetype1,
     filetype2,
     dir_params,
     logger,
 ):
     """Ingest paired datasets for overlapping stations and create interactive Plotly time series."""
+    start_str = start_date.replace('T', ' ').replace('Z', '')
+    end_str = end_date.replace('T', ' ').replace('Z', '')
+
     logger.info('--- Starting Comparison Plotting ---')
 
     try:
@@ -169,7 +172,6 @@ def generate_comparisons(
     for var in vars_to_process:
         var = var.strip()
         display_var = var.replace('_', ' ').title()
-
         var_map = {
             'water_level': 'wl',
             'water_temperature': 'temp',
@@ -182,8 +184,8 @@ def generate_comparisons(
             y_title = f'Water Level<br>(<i>meters {datum}</i>)'
             unit = 'm'
         elif short_var == 'temp':
-            y_title = 'Water Temperature<br>(<i>\u00b0C</i>)'
-            unit = '\u00b0C'
+            y_title = 'Water Temperature<br>(<i>°C</i>)'
+            unit = '°C'
         elif short_var == 'cu':
             y_title = 'Current Speed<br>(<i>knots</i>)'
             unit = 'knots'
@@ -415,7 +417,7 @@ def generate_comparisons(
                                     fill='toself',
                                     fillcolor='rgba(255, 165, 0, 0.3)',
                                     line=dict(color='rgba(255,255,255,0)'),
-                                    name=f'Target Error (\u00B1{x1:.2f} {unit})',
+                                    name=f'Target Error (±{x1:.2f} {unit})',
                                     hoverinfo='skip',
                                 ),
                                 row=2,
@@ -428,7 +430,7 @@ def generate_comparisons(
                                     fill='toself',
                                     fillcolor='rgba(255, 0, 0, 0.15)',
                                     line=dict(color='rgba(255,255,255,0)'),
-                                    name=f'2x Target Error (\u00B1{x2:.2f} {unit})',
+                                    name=f'2x Target Error (±{x2:.2f} {unit})',
                                     hoverinfo='skip',
                                 ),
                                 row=2,
@@ -481,7 +483,8 @@ def generate_comparisons(
 
                         ts_title = (
                             f'<b>Time Series Comparison: {station_key} - '
-                            f'{display_var} ({cast_title})</b>'
+                            f'{display_var} ({cast_title})</b><br>'
+                            f'<span style="font-size:16px">{start_str} to {end_str}</span>'
                         )
                         fig_ts.update_layout(
                             title=dict(
@@ -511,7 +514,7 @@ def generate_comparisons(
                                 itemclick='toggle',
                                 itemdoubleclick=False,
                             ),
-                            margin=dict(t=120, b=120),
+                            margin=dict(t=140, b=120),
                             height=780,
                             width=900,
                         )
@@ -611,7 +614,10 @@ def generate_comparisons(
                         logger.error('Error plotting TS for %s: %s', station_key, err)
 
     if not generated_any_plots:
-        logger.error('No overlapping paired data files found. Pair generation either failed or no valid stations overlap.')
+        logger.error(
+            'No overlapping paired data files found. Pair generation either '
+            'failed or no valid stations overlap.'
+        )
         sys.exit(1)
 
 
@@ -1446,6 +1452,7 @@ def setup_logger(home_path, config_file_arg):
     try:
         # pylint: disable=import-outside-toplevel
         from ofs_skill.obs_retrieval import utils
+
         config_file = utils.Utils(config_file_arg).get_config_file()
     except (FileNotFoundError, ImportError) as err:
         print(f'CRITICAL ERROR: {err}')
@@ -1661,6 +1668,7 @@ def main(args):
     )
 
     logger.info('Program Complete!')
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
