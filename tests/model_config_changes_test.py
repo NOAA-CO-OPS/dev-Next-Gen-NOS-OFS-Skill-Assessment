@@ -1,28 +1,37 @@
-"""Tests for the model configuration change catalog loader.
+"""Tests for the model configuration change catalog and check.
 
 ``conf/model_config_changes.csv`` lists the changes after which an OFS's
 output is no longer comparable with output from before them. These tests
 cover loading a valid catalog, every validation the loader performs (each
-failure must name the line it found), path resolution, and the shipped
-catalog itself.
+failure must name the line it found), path resolution, the shipped
+catalog, and the preflight check: its window, matching rule, suggested
+windows and outcomes.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
 from ofs_skill import model_processing
+from ofs_skill.model_processing import model_config_changes as mcc
+from ofs_skill.model_processing.get_fcst_cycle import nowcast_period_hours
 from ofs_skill.model_processing.model_config_changes import (
     CATALOG_FILENAME,
     CHANGE_TYPES,
     ConfigChange,
     ModelConfigCatalogError,
     catalog_path,
+    check_window_start,
+    find_config_changes_in_window,
     load_model_config_changes,
+    suggest_passing_windows,
+    validate_assessment_window,
 )
 from ofs_skill.obs_retrieval.utils import get_project_root
 
@@ -363,3 +372,349 @@ def test_public_names_are_exported_from_model_processing():
                  'ModelConfigCatalogError', 'catalog_path', 'load_model_config_changes'):
         assert name in model_processing.__all__
         assert hasattr(model_processing, name)
+
+
+# ===========================================================================
+# The check: window, matching rule, suggested windows, preflight
+# ===========================================================================
+
+ISO = '%Y-%m-%dT%H:%M:%SZ'
+START = datetime(2025, 1, 10, tzinfo=UTC)
+END = datetime(2025, 1, 12, tzinfo=UTC)
+H = timedelta(hours=1)
+S = timedelta(seconds=1)
+
+
+def _prop(ofs='cbofs', start=START, end=END, whichcasts=('forecast_a',),
+          horizonskill=False, path=None, fmt=ISO):
+    return SimpleNamespace(
+        ofs=ofs, start_date_full=start.strftime(fmt), end_date_full=end.strftime(fmt),
+        whichcasts=list(whichcasts) if not isinstance(whichcasts, str) else whichcasts,
+        horizonskill=horizonskill, path=path)
+
+
+def _change(when, ofs='cbofs', change_type='mesh', model_version='v4.0.0',
+            description='New mesh'):
+    return ConfigChange(ofs=ofs, first_cycle_utc=when, change_type=change_type,
+                        model_version=model_version, description=description,
+                        source='https://example.gov/notice', date_source='Production log')
+
+
+def _spanned(prop, changes):
+    """Apply the matching rule the way the preflight does: once per
+    whichcast, nowcast shifted by its period, results combined."""
+    check_start = check_window_start(prop)
+    end = mcc._parse_run_time(prop.end_date_full)
+    found = []
+    for cast in mcc._run_whichcasts(prop):
+        shift = nowcast_period_hours(prop.ofs) if cast == 'nowcast' else 0
+        for change in find_config_changes_in_window(
+                prop.ofs, check_start, end, changes, nowcast_shift_hours=shift):
+            if change not in found:
+                found.append(change)
+    return found
+
+
+# --- check_window_start ----------------------------------------------------
+
+@pytest.mark.parametrize('ofs, whichcasts, horizonskill, hours', [
+    ('cbofs', ['forecast_a'], False, 6),           # lookback only
+    ('cbofs', ['nowcast'], False, 6),
+    ('cbofs', ['forecast_b'], False, 6),           # f001-f006 = lookback
+    ('wcofs', ['forecast_b'], False, 24),          # f001-f024
+    ('wcofs', ['nowcast', 'forecast_a'], False, 6),
+    ('cbofs', ['forecast_b'], True, 48),           # horizon: forecast length
+    ('wcofs', ['forecast_b'], True, 72),
+    ('loofs2', ['hindcast'], False, 6),            # outside the named three
+    ('wcofs', 'nowcast,forecast_b', False, 24),    # unparsed string form
+])
+def test_check_window_start(ofs, whichcasts, horizonskill, hours):
+    prop = _prop(ofs=ofs, whichcasts=whichcasts, horizonskill=horizonskill)
+    assert check_window_start(prop) == START - hours * H
+
+
+def test_check_window_start_falls_back_to_single_whichcast():
+    prop = _prop(ofs='wcofs', whichcasts=())
+    prop.whichcast = 'forecast_b'
+    assert check_window_start(prop) == START - 24 * H
+
+
+@pytest.mark.parametrize('fmt', [ISO, '%Y%m%d-%H:%M:%S'])
+def test_both_date_formats(fmt):
+    prop = _prop(fmt=fmt)
+    assert check_window_start(prop) == START - 6 * H
+    assert _spanned(prop, [_change(START), _change(END + S, change_type='datum')]) \
+        == [_change(START)]
+
+
+def test_unparseable_date_is_rejected():
+    prop = _prop()
+    prop.start_date_full = '01/10/2025'
+    with pytest.raises(ValueError, match='Cannot parse run date'):
+        check_window_start(prop)
+
+
+# --- matching rule ---------------------------------------------------------
+
+@pytest.mark.parametrize('when, matches', [
+    (START, True),                  # exactly at start
+    (START - 3 * H, True),          # inside the lookback only
+    (START - 6 * H + S, True),
+    (START - 6 * H, False),         # check_start itself is excluded
+    (END, True),                    # exactly at end
+    (END + S, False),               # just after end
+])
+def test_matching_boundaries(when, matches):
+    assert bool(_spanned(_prop(), [_change(when)])) is matches
+
+
+def test_find_ignores_other_ofs_and_is_case_insensitive():
+    changes = [_change(START, ofs='dbofs'), _change(START + H)]
+    assert find_config_changes_in_window('CBOFS', START - 6 * H, END, changes) \
+        == [_change(START + H)]
+
+
+def test_ofs_with_no_rows():
+    changes = [_change(START, ofs='dbofs'), _change(END, ofs='tbofs')]
+    assert _spanned(_prop(), changes) == []
+
+
+def test_forecast_b_reach_back_wcofs():
+    change = _change(START - 20 * H, ofs='wcofs')
+    assert _spanned(_prop(ofs='wcofs', whichcasts=['forecast_b']), [change]) == [change]
+    assert _spanned(_prop(ofs='wcofs', whichcasts=['forecast_a']), [change]) == []
+
+
+def test_forecast_b_reach_back_default_six_hours():
+    inside, outside = _change(START - 5 * H), _change(START - 7 * H, change_type='datum')
+    assert _spanned(_prop(whichcasts=['forecast_b']), [outside, inside]) == [inside]
+
+
+def test_horizon_reach_back():
+    change = _change(START - 40 * H)
+    assert _spanned(_prop(whichcasts=['forecast_b'], horizonskill=True), [change]) == [change]
+    assert _spanned(_prop(whichcasts=['forecast_b'], horizonskill=False), [change]) == []
+    assert _spanned(_prop(whichcasts=['forecast_b'], horizonskill='False'), [change]) == []
+
+
+def test_nowcast_shift():
+    # cbofs: 4 cycles a day, so a cycle's nowcast covers the 6 h before it.
+    after_end = _change(END + 3 * H)
+    assert _spanned(_prop(whichcasts=['nowcast']), [after_end]) == [after_end]
+    assert _spanned(_prop(whichcasts=['forecast_a']), [after_end]) == []
+    # A change at the start: every nowcast in the window comes from cycles
+    # at or after it, so nothing old-configuration reaches the statistics.
+    assert _spanned(_prop(whichcasts=['nowcast']), [_change(START)]) == []
+    # One-cycle OFS: 24 h shift.
+    late = _change(END + 20 * H, ofs='wcofs')
+    assert _spanned(_prop(ofs='wcofs', whichcasts=['nowcast']), [late]) == [late]
+
+
+def test_find_with_shift_directly():
+    change = _change(END + 6 * H)
+    assert find_config_changes_in_window('cbofs', START, END, [change], 6) == [change]
+    assert find_config_changes_in_window('cbofs', START, END, [change], 5) == []
+
+
+def test_multiple_whichcasts_union_without_duplicates():
+    at_start = _change(START)                         # forecast_b only
+    after_end = _change(END + 3 * H, change_type='datum')  # nowcast only
+    middle = _change(START + 12 * H, change_type='forcing')  # both
+    prop = _prop(whichcasts=['nowcast', 'forecast_b'])
+    assert sorted(mcc._changes_spanned_by_run(prop, [at_start, middle, after_end]),
+                  key=lambda c: c.first_cycle_utc) == [at_start, middle, after_end]
+    assert len(mcc._changes_spanned_by_run(prop, [middle])) == 1
+
+
+def test_several_changes_in_one_window():
+    changes = [_change(START + 6 * H), _change(START + 30 * H, change_type='datum'),
+               _change(END + H, change_type='forcing')]
+    assert mcc._changes_spanned_by_run(_prop(), changes) == changes[:2]
+
+
+# --- suggested windows -----------------------------------------------------
+
+def _assert_windows_pass(prop, changes, windows):
+    for start, end in windows:
+        assert start < end
+        sub = _prop(ofs=prop.ofs, start=start, end=end, whichcasts=prop.whichcasts,
+                    horizonskill=prop.horizonskill)
+        assert _spanned(sub, changes) == [], (start, end)
+        assert mcc._changes_spanned_by_run(sub, changes) == []
+
+
+def test_suggested_windows_single_change():
+    change = _change(START + 24 * H)
+    prop = _prop(whichcasts=['forecast_b'])
+    windows = suggest_passing_windows(prop, [change])
+    assert windows == [(START, change.first_cycle_utc - S),
+                       (change.first_cycle_utc + 6 * H, END)]
+    _assert_windows_pass(prop, [change], windows)
+
+
+@pytest.mark.parametrize('ofs, whichcasts, horizonskill', [
+    ('cbofs', ['forecast_a'], False),
+    ('cbofs', ['nowcast'], False),
+    ('cbofs', ['nowcast', 'forecast_b'], False),
+    ('cbofs', ['forecast_b'], True),
+    ('wcofs', ['nowcast', 'forecast_b'], False),
+    ('wcofs', ['forecast_b'], False),
+    ('loofs2', ['hindcast'], False),
+])
+@pytest.mark.parametrize('offsets', [
+    [24], [1], [47], [0], [-3], [10, 30], [10, 11], [5, 25, 40],
+])
+def test_suggested_windows_pass(ofs, whichcasts, horizonskill, offsets):
+    start, end = START, START + 48 * H
+    changes = [_change(start + o * H, ofs=ofs, change_type=t)
+               for o, t in zip(offsets, ['mesh', 'datum', 'forcing'])]
+    prop = _prop(ofs=ofs, start=start, end=end, whichcasts=whichcasts,
+                 horizonskill=horizonskill)
+    matched = mcc._changes_spanned_by_run(prop, changes)
+    windows = suggest_passing_windows(prop, matched)
+    _assert_windows_pass(prop, changes, windows)
+    assert windows == sorted(windows)
+    for (_, prev_end), (next_start, _) in zip(windows, windows[1:]):
+        assert prev_end < next_start
+
+
+def test_suggested_windows_drop_empty_ones():
+    # A change 2 h before the end leaves no room after it (6 h reach-back),
+    # and one 2 h after the start leaves none before it with nowcast.
+    prop = _prop(whichcasts=['nowcast', 'forecast_b'])
+    changes = [_change(START + 2 * H), _change(END - 2 * H, change_type='datum')]
+    windows = suggest_passing_windows(prop, changes)
+    assert windows == [(START + 2 * H + 6 * H, END - 2 * H - 6 * H - S)]
+    _assert_windows_pass(prop, changes, windows)
+
+
+# --- validate_assessment_window --------------------------------------------
+
+LOGGER = logging.getLogger('model_config_changes_test')
+
+
+def _catalog_dir(tmp_path, *rows, header=HEADER):
+    conf = tmp_path / 'conf'
+    conf.mkdir(exist_ok=True)
+    (conf / CATALOG_FILENAME).write_text(
+        '\n'.join([header, *rows]) + '\n', encoding='utf-8')
+    return tmp_path
+
+
+def _records(caplog, level):
+    return [r.getMessage() for r in caplog.records if r.levelno == level]
+
+
+def test_validate_passes_and_logs_info(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    path = _catalog_dir(tmp_path, _row(ofs='cbofs', first_cycle_utc='2025-03-01T00:00:00Z'))
+    assert validate_assessment_window(_prop(path=path), LOGGER) is None
+    infos = _records(caplog, logging.INFO)
+    assert len(infos) == 1
+    assert infos[0].startswith('No model configuration change for CBOFS between '
+                               '2025-01-09T18:00:00Z and 2025-01-12T00:00:00Z')
+
+
+def test_validate_with_shipped_catalog_passes(caplog):
+    caplog.set_level(logging.INFO)
+    validate_assessment_window(_prop(path=None), LOGGER)
+    assert _records(caplog, logging.ERROR) == []
+
+
+def test_validate_aborts_on_match(tmp_path, caplog):
+    path = _catalog_dir(
+        tmp_path,
+        'cbofs,2025-01-11T00:00:00Z,mesh,v4.0.0,New 3D mesh,https://example.gov/n1,Log',
+        'cbofs,2025-01-11T00:00:00Z,datum,,Datum moved to MLLW,https://example.gov/n2,Email')
+    with pytest.raises(SystemExit) as excinfo:
+        validate_assessment_window(_prop(path=path, whichcasts=['forecast_b']), LOGGER)
+    assert excinfo.value.code == 1
+    (message,) = _records(caplog, logging.ERROR)
+    assert message == (
+        'Assessment window 2025-01-10T00:00:00Z to 2025-01-12T00:00:00Z spans a model '
+        'configuration change for CBOFS:\n'
+        '  2025-01-11T00:00:00Z  mesh  v4.0.0  New 3D mesh\n'
+        '    Source: https://example.gov/n1\n'
+        '  2025-01-11T00:00:00Z  datum  Datum moved to MLLW\n'
+        '    Source: https://example.gov/n2\n'
+        'Split the assessment window at the configuration-change date, e.g.:\n'
+        '  2025-01-10T00:00:00Z to 2025-01-10T23:59:59Z\n'
+        '  2025-01-11T06:00:00Z to 2025-01-12T00:00:00Z\n'
+        'To run anyway, use --Ignore_Model_Config_Change_Dates. Abort!')
+
+
+def test_validate_abort_without_passing_window(tmp_path, caplog):
+    path = _catalog_dir(tmp_path, _row(ofs='cbofs', first_cycle_utc='2025-01-10T01:00:00Z'))
+    # nowcast eats the 6 h before the change; the reach-back eats the 6 h after.
+    prop = _prop(path=path, end=START + 4 * H, whichcasts=['nowcast', 'forecast_a'])
+    with pytest.raises(SystemExit):
+        validate_assessment_window(prop, LOGGER)
+    (message,) = _records(caplog, logging.ERROR)
+    assert 'No part of this assessment window avoids the change' in message
+
+
+def test_validate_override_with_matches_warns(tmp_path, caplog):
+    path = _catalog_dir(tmp_path, _row(ofs='cbofs', first_cycle_utc='2025-01-11T00:00:00Z',
+                                       model_version=''))
+    assert validate_assessment_window(_prop(path=path), LOGGER, ignore_dates=True) is None
+    assert _records(caplog, logging.ERROR) == []
+    (warning,) = _records(caplog, logging.WARNING)
+    assert 'spans a model configuration change for CBOFS' in warning
+    assert '  2025-01-11T00:00:00Z  mesh  Desc\n' in warning
+    assert 'overridden (--Ignore_Model_Config_Change_Dates)' in warning
+
+
+@pytest.fixture
+def no_catalog(tmp_path, monkeypatch):
+    """Neither the working directory nor the installation has a catalog."""
+    install = tmp_path / 'install'
+    monkeypatch.setattr(mcc, 'get_project_root', lambda: install)
+    monkeypatch.setattr(
+        mcc, 'resolve_asset_path',
+        lambda base, *parts: str(install.joinpath(*parts)))
+    work = tmp_path / 'work'
+    work.mkdir()
+    return work, install
+
+
+def test_validate_missing_catalog_aborts(no_catalog, caplog):
+    work, install = no_catalog
+    with pytest.raises(SystemExit) as excinfo:
+        validate_assessment_window(_prop(path=work), LOGGER)
+    assert excinfo.value.code == 1
+    (message,) = _records(caplog, logging.ERROR)
+    assert os.path.join(str(work), 'conf', CATALOG_FILENAME) in message
+    assert str(install / 'conf' / CATALOG_FILENAME) in message
+    assert 'working directory given with -p' in message
+    assert message.endswith('Abort!')
+
+
+def test_validate_missing_catalog_with_ignore_warns(no_catalog, caplog):
+    work, _ = no_catalog
+    assert validate_assessment_window(_prop(path=work), LOGGER, ignore_dates=True) is None
+    assert _records(caplog, logging.ERROR) == []
+    (warning,) = _records(caplog, logging.WARNING)
+    assert 'not found' in warning and 'Skipping' in warning
+
+
+def test_validate_malformed_catalog_aborts(tmp_path, caplog):
+    path = _catalog_dir(tmp_path, header='ofs,when')
+    with pytest.raises(SystemExit) as excinfo:
+        validate_assessment_window(_prop(path=path), LOGGER)
+    assert excinfo.value.code == 1
+    (message,) = _records(caplog, logging.ERROR)
+    assert 'line 1: the header row must be' in message
+
+
+def test_validate_malformed_catalog_with_ignore_warns(tmp_path, caplog):
+    path = _catalog_dir(tmp_path, _row(ofs='CBOFS'))
+    assert validate_assessment_window(_prop(path=path), LOGGER, ignore_dates=True) is None
+    (warning,) = _records(caplog, logging.WARNING)
+    assert 'line 2:' in warning and 'Skipping' in warning
+
+
+def test_check_names_are_exported():
+    for name in ('check_window_start', 'find_config_changes_in_window',
+                 'suggest_passing_windows', 'validate_assessment_window',
+                 'nowcast_period_hours', 'forecast_b_max_lead_hours'):
+        assert name in model_processing.__all__

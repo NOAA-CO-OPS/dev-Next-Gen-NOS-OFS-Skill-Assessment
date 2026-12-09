@@ -8,9 +8,29 @@ datum change, ...). The catalog has one row per change and covers all
 OFSs.
 
 An assessment window that spans one of these changes compares two
-different model configurations against the same observations. A
-preflight check will use this catalog to stop such runs; this module
-only reads and validates the catalog and does not act on it.
+different model configurations against the same observations.
+:func:`validate_assessment_window` is the preflight check that stops
+such runs; the other functions here load the catalog and compute the
+window it is checked against.
+
+Check window
+------------
+Model data from before the requested start reaches the skill
+statistics, so the window checked against the catalog starts earlier
+than the run (:func:`check_window_start`):
+
+- every run: the 1D pairing keeps ``PAIRING_LOOKBACK_HOURS`` before the
+  start;
+- forecast_b: forecasts issued up to ``forecast_b_max_lead_hours(ofs)``
+  before the start are valid inside the window;
+- forecast-horizon skill (``prop.horizonskill``): cycles issued up to the
+  full forecast length (``get_fcst_hours``) before the start are used.
+
+An old-configuration forecast that is valid after the change counts as
+crossing it. A nowcast at a given valid time comes from a cycle issued up
+to ``nowcast_period_hours(ofs)`` later, so for nowcast runs a change is
+compared ``nowcast_period_hours`` earlier
+(:func:`find_config_changes_in_window`).
 
 Catalog format
 --------------
@@ -46,13 +66,20 @@ from __future__ import annotations
 import csv
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import TextIO
+from datetime import UTC, datetime, timedelta
+from logging import Logger
+from typing import Any, TextIO
 
+from ofs_skill.model_processing.get_fcst_cycle import (
+    forecast_b_max_lead_hours,
+    get_fcst_hours,
+    nowcast_period_hours,
+)
 from ofs_skill.model_processing.model_source import get_model_source
-from ofs_skill.obs_retrieval.utils import resolve_asset_path
+from ofs_skill.obs_retrieval.utils import get_project_root, resolve_asset_path
+from ofs_skill.utils.pairing import PAIRING_LOOKBACK_HOURS
 
 CATALOG_FILENAME = 'model_config_changes.csv'
 
@@ -332,3 +359,309 @@ def _parse_row(fields: list[str], path: str, line: int) -> ConfigChange:
 def _format_time(value: datetime) -> str:
     """Format a catalog time the way the catalog writes it."""
     return value.strftime(_TIME_FORMAT)
+
+
+# ---------------------------------------------------------------------------
+# The check
+# ---------------------------------------------------------------------------
+
+# Both forms prop.start_date_full / end_date_full take in the pipeline.
+_RUN_TIME_FORMATS = ('%Y-%m-%dT%H:%M:%SZ', '%Y%m%d-%H:%M:%S')
+
+_IGNORE_FLAG = '--Ignore_Model_Config_Change_Dates'
+
+
+def _parse_run_time(value: Any) -> datetime:
+    """Parse a run start/end in either pipeline format, as aware UTC."""
+    for fmt in _RUN_TIME_FORMATS:
+        try:
+            return datetime.strptime(str(value), fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    raise ValueError(
+        f'Cannot parse run date {value!r}; expected YYYY-MM-DDTHH:MM:SSZ '
+        f'or YYYYMMDD-HH:MM:SS')
+
+
+def _run_whichcasts(prop: Any) -> list[str]:
+    """
+    The whichcasts of the run, lowercase and without repeats.
+
+    ``prop.whichcasts`` is a list once the entry point has parsed it, or
+    the raw comma-separated string before that; a run built for a single
+    whichcast may only set ``prop.whichcast``.
+    """
+    casts = getattr(prop, 'whichcasts', None)
+    if isinstance(casts, str):
+        casts = casts.replace('[', '').replace(']', '').replace(' ', '').split(',')
+    names = [str(cast).strip().lower() for cast in (casts or [])]
+    names = [name for name in names if name]
+    if not names:
+        single = str(getattr(prop, 'whichcast', '') or '').strip().lower()
+        names = [single] if single else []
+    return list(dict.fromkeys(names))
+
+
+def _horizon_skill(prop: Any) -> bool:
+    """Whether the run uses forecast-horizon skill (``-hs``)."""
+    value = getattr(prop, 'horizonskill', False)
+    if isinstance(value, str):
+        return value.strip().lower() in ('true', 'yes', '1')
+    return bool(value)
+
+
+def _reach_back_hours(prop: Any) -> int:
+    """Hours before the run start that model data in the statistics reach."""
+    hours = PAIRING_LOOKBACK_HOURS
+    if 'forecast_b' in _run_whichcasts(prop):
+        hours = max(hours, forecast_b_max_lead_hours(prop.ofs))
+    if _horizon_skill(prop):
+        fcstlength, _ = get_fcst_hours(prop.ofs)
+        hours = max(hours, int(fcstlength))
+    return hours
+
+
+def _nowcast_shifts(prop: Any) -> list[int]:
+    """The nowcast shift, in hours, for each whichcast of the run."""
+    period = nowcast_period_hours(prop.ofs)
+    casts = _run_whichcasts(prop) or ['']
+    return [period if cast == 'nowcast' else 0 for cast in casts]
+
+
+def check_window_start(prop: Any) -> datetime:
+    """
+    Earliest valid time of model data that reaches the run's statistics.
+
+    The earliest of, over all whichcasts in the run: the run start minus
+    ``PAIRING_LOOKBACK_HOURS``; for forecast_b, the start minus
+    ``forecast_b_max_lead_hours(ofs)``; with forecast-horizon skill, the
+    start minus the OFS forecast length. forecast_a reaches back no
+    further than the lookback, and so does any other whichcast.
+
+    Parameters
+    ----------
+    prop : ModelProperties
+        Uses ``ofs``, ``start_date_full`` (``YYYY-MM-DDTHH:MM:SSZ`` or
+        ``YYYYMMDD-HH:MM:SS``), ``whichcasts`` (or ``whichcast``) and
+        ``horizonskill``.
+
+    Returns
+    -------
+    datetime
+        Timezone-aware, in UTC.
+
+    Raises
+    ------
+    ValueError
+        If ``start_date_full`` is in neither format.
+    """
+    start = _parse_run_time(prop.start_date_full)
+    return start - timedelta(hours=_reach_back_hours(prop))
+
+
+def find_config_changes_in_window(
+        ofs: str,
+        check_start: datetime,
+        end: datetime,
+        changes: Iterable[ConfigChange],
+        nowcast_shift_hours: int = 0,
+) -> list[ConfigChange]:
+    """
+    Catalog changes for *ofs* that fall inside a check window.
+
+    A change matches if
+    ``check_start < first_cycle_utc - nowcast_shift_hours <= end``.
+
+    Parameters
+    ----------
+    ofs : str
+        OFS id; compared case-insensitively with the catalog.
+    check_start : datetime
+        Start of the check window (exclusive), usually from
+        :func:`check_window_start`. Timezone-aware.
+    end : datetime
+        End of the run (inclusive). Timezone-aware.
+    changes : iterable of ConfigChange
+        The catalog, from :func:`load_model_config_changes`.
+    nowcast_shift_hours : int, optional
+        For nowcast, ``nowcast_period_hours(ofs)``: a cycle's nowcast
+        covers the hours before it, so new-configuration nowcast data
+        starts that much before the change's first cycle. Default 0.
+
+    Returns
+    -------
+    list of ConfigChange
+        Matching changes, in catalog order.
+    """
+    ofs = ofs.lower()
+    shift = timedelta(hours=nowcast_shift_hours)
+    return [change for change in changes
+            if change.ofs == ofs and check_start < change.first_cycle_utc - shift <= end]
+
+
+def _changes_spanned_by_run(prop: Any, changes: Iterable[ConfigChange]) -> list[ConfigChange]:
+    """Union over the run's whichcasts of the matching changes, by time."""
+    changes = list(changes)
+    check_start = check_window_start(prop)
+    end = _parse_run_time(prop.end_date_full)
+    matched: dict[ConfigChange, None] = {}
+    for shift in dict.fromkeys(_nowcast_shifts(prop)):
+        for change in find_config_changes_in_window(
+                prop.ofs, check_start, end, changes, nowcast_shift_hours=shift):
+            matched[change] = None
+    return sorted(matched, key=lambda change: change.first_cycle_utc)
+
+
+def suggest_passing_windows(
+        prop: Any, matched: Iterable[ConfigChange]) -> list[tuple[datetime, datetime]]:
+    """
+    Split the requested range into windows that each pass the check.
+
+    A window before a change ends 1 s before the change (before the
+    change minus the nowcast shift, for runs that include nowcast). A
+    window after a change starts late enough that its own check window
+    begins at or after the change, so the lookback and forecast reach-back
+    stay on the new configuration. The gap between the two is left out.
+    Empty windows are dropped.
+
+    Parameters
+    ----------
+    prop : ModelProperties
+        The run; see :func:`check_window_start`. Also uses
+        ``end_date_full``.
+    matched : iterable of ConfigChange
+        Every change the run spans, as found for the same *prop*.
+
+    Returns
+    -------
+    list of (datetime, datetime)
+        ``(start, end)`` pairs in time order, timezone-aware UTC. Empty if
+        no part of the range can pass.
+    """
+    start = _parse_run_time(prop.start_date_full)
+    end = _parse_run_time(prop.end_date_full)
+    reach = timedelta(hours=_reach_back_hours(prop))
+    shifts = _nowcast_shifts(prop)
+    max_shift = timedelta(hours=max(shifts))
+    min_shift = timedelta(hours=min(shifts))
+    one_second = timedelta(seconds=1)
+
+    windows = []
+    cursor = start
+    for change in sorted(matched, key=lambda c: c.first_cycle_utc):
+        before_end = min(end, change.first_cycle_utc - max_shift - one_second)
+        if cursor < before_end:
+            windows.append((cursor, before_end))
+        cursor = max(cursor, change.first_cycle_utc - min_shift + reach)
+    if cursor < end:
+        windows.append((cursor, end))
+    return windows
+
+
+def _catalog_locations(base_path: Any) -> list[str]:
+    """Every place :func:`catalog_path` looks, working directory first."""
+    locations = []
+    if base_path:
+        locations.append(os.path.join(str(base_path), 'conf', CATALOG_FILENAME))
+    locations.append(str(get_project_root() / 'conf' / CATALOG_FILENAME))
+    return locations
+
+
+def _format_change_details(changes: Iterable[ConfigChange]) -> str:
+    """One indented block per change: the catalog row, then its source."""
+    blocks = []
+    for change in changes:
+        fields = [_format_time(change.first_cycle_utc), change.change_type]
+        if change.model_version.strip():
+            fields.append(change.model_version)
+        fields.append(change.description)
+        blocks.append('  ' + '  '.join(fields) + f'\n    Source: {change.source}')
+    return '\n'.join(blocks)
+
+
+def validate_assessment_window(prop: Any, logger: Logger, ignore_dates: bool = False) -> None:
+    """
+    Stop the run if its window spans a model configuration change.
+
+    Looks the run up in the catalog found by ``catalog_path(prop.path)``.
+    A missing or malformed catalog, or a match, logs an error and exits;
+    with *ignore_dates* each of these logs a warning and the run goes on.
+    No match logs one info line.
+
+    Parameters
+    ----------
+    prop : ModelProperties
+        Uses ``path``, ``ofs``, ``start_date_full``, ``end_date_full``,
+        ``whichcasts`` (or ``whichcast``) and ``horizonskill``.
+    logger : Logger
+        Where the outcome is logged.
+    ignore_dates : bool, optional
+        Override the check (``--Ignore_Model_Config_Change_Dates``).
+        Default False.
+
+    Raises
+    ------
+    SystemExit
+        With code 1, when the catalog is missing or malformed or the
+        window spans a change, unless *ignore_dates* is set.
+    """
+    path = catalog_path(prop.path)
+    if not os.path.isfile(path):
+        message = (
+            'Model configuration change catalog not found; looked for '
+            + ' and '.join(_catalog_locations(prop.path))
+            + '. Copy conf/model_config_changes.csv from the installation into '
+            'the working directory given with -p, as '
+            '<working directory>/conf/model_config_changes.csv.')
+        if ignore_dates:
+            logger.warning(
+                '%s Skipping the model configuration change check (%s).',
+                message, _IGNORE_FLAG)
+            return
+        logger.error('%s Abort!', message)
+        raise SystemExit(1)
+
+    try:
+        changes = load_model_config_changes(path)
+    except ModelConfigCatalogError as exc:
+        if ignore_dates:
+            logger.warning(
+                'Model configuration change catalog is invalid: %s. Skipping the '
+                'model configuration change check (%s).', exc, _IGNORE_FLAG)
+            return
+        logger.error('Model configuration change catalog is invalid: %s. Abort!', exc)
+        raise SystemExit(1) from None
+
+    start = _parse_run_time(prop.start_date_full)
+    end = _parse_run_time(prop.end_date_full)
+    matched = _changes_spanned_by_run(prop, changes)
+    if not matched:
+        logger.info(
+            'No model configuration change for %s between %s and %s '
+            '(assessment window plus model data reach-back).',
+            prop.ofs.upper(), _format_time(check_window_start(prop)), _format_time(end))
+        return
+
+    heading = (
+        f'Assessment window {_format_time(start)} to {_format_time(end)} spans a '
+        f'model configuration change for {prop.ofs.upper()}:\n'
+        + _format_change_details(matched))
+    if ignore_dates:
+        logger.warning(
+            '%s\nThe model configuration change check is overridden (%s); the run '
+            'continues, and its statistics mix model configurations.',
+            heading, _IGNORE_FLAG)
+        return
+
+    windows = suggest_passing_windows(prop, matched)
+    if windows:
+        suggestion = (
+            'Split the assessment window at the configuration-change date, e.g.:\n'
+            + '\n'.join(f'  {_format_time(s)} to {_format_time(e)}' for s, e in windows))
+    else:
+        suggestion = (
+            'No part of this assessment window avoids the change; choose dates '
+            'entirely before or after it.')
+    logger.error(
+        '%s\n%s\nTo run anyway, use %s. Abort!', heading, suggestion, _IGNORE_FLAG)
+    raise SystemExit(1)
