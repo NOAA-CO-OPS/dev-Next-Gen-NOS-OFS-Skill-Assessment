@@ -314,6 +314,10 @@ def _parse_row(fields: list[str], path: str, line: int) -> ConfigChange:
         if not row[column].strip():
             raise _problem(path, line, f'{column} is empty')
 
+    # The description is shown to users as one line of an error message.
+    if '\n' in row['description'] or '\r' in row['description']:
+        raise _problem(path, line, 'description must be a single line (contains a line break)')
+
     return ConfigChange(
         ofs=ofs,
         first_cycle_utc=first_cycle_utc,

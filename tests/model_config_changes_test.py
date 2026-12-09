@@ -258,6 +258,26 @@ def test_required_text_columns_must_be_non_empty(tmp_path, column, value):
     _assert_fails(path, 3, f'{column} is empty')
 
 
+@pytest.mark.parametrize('line_break', ['\n', '\r', '\r\n'])
+def test_description_must_be_a_single_line(tmp_path, line_break):
+    """A quoted description may span lines in CSV, but it is shown to users
+    as one line of an error message, so a line break is rejected. The
+    error names the line the record starts on."""
+    bad = _row(description=f'"First line{line_break}second line"')
+    path = tmp_path / 'catalog.csv'
+    path.write_bytes(f'{HEADER}\n{ROW_CBOFS_MESH}\n{bad}\n'.encode())
+    _assert_fails(path, 3, 'description must be a single line')
+
+
+def test_line_numbers_after_a_multi_line_field(tmp_path):
+    """Physical lines are counted, so a record spanning two lines moves
+    the next record's line number down by one."""
+    spanning = ROW_CBOFS_MESH.replace('Production log', '"Production\nlog"')
+    path = tmp_path / 'catalog.csv'
+    path.write_bytes(f'{HEADER}\n{spanning}\n{_row(ofs="CBOFS")}\n'.encode())
+    _assert_fails(path, 4, 'must be lowercase')
+
+
 def test_model_version_may_be_blank(tmp_path):
     changes = load_model_config_changes(_write(tmp_path, _row(model_version='')))
     assert changes[0].model_version == ''
