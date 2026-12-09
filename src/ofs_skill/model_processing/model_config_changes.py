@@ -16,21 +16,26 @@ window it is checked against.
 Check window
 ------------
 Model data from before the requested start reaches the skill
-statistics, so the window checked against the catalog starts earlier
-than the run (:func:`check_window_start`):
+statistics, so each whichcast in the run is checked against the catalog
+from its own, earlier, start (:func:`check_window_start`):
 
-- every run: the 1D pairing keeps ``PAIRING_LOOKBACK_HOURS`` before the
-  start;
-- forecast_b: forecasts issued up to ``forecast_b_max_lead_hours(ofs)``
-  before the start are valid inside the window;
-- forecast-horizon skill (``prop.horizonskill``): cycles issued up to the
-  full forecast length (``get_fcst_hours``) before the start are used.
+nowcast
+    start - ``PAIRING_LOOKBACK_HOURS`` (the 1D pairing lookback). A
+    nowcast at a given valid time comes from a cycle issued up to
+    ``nowcast_period_hours(ofs)`` later, so a change is compared that
+    much earlier (:func:`find_config_changes_in_window`).
+forecast_a
+    start - ``PAIRING_LOOKBACK_HOURS``.
+forecast_b
+    start - the largest of the lookback, ``forecast_b_max_lead_hours``,
+    ``nowcast_period_hours`` and, with forecast-horizon skill
+    (``prop.horizonskill``), the forecast length from ``get_fcst_hours``.
+hindcast
+    Not supported (used only for LOOFS2): the check stops the run, or,
+    with ``ignore_dates``, warns and checks the other whichcasts only.
 
-An old-configuration forecast that is valid after the change counts as
-crossing it. A nowcast at a given valid time comes from a cycle issued up
-to ``nowcast_period_hours(ofs)`` later, so for nowcast runs a change is
-compared ``nowcast_period_hours`` earlier
-(:func:`find_config_changes_in_window`).
+The matches of all whichcasts are combined. An old-configuration
+forecast that is valid after the change counts as crossing it.
 
 Catalog format
 --------------
@@ -410,33 +415,51 @@ def _horizon_skill(prop: Any) -> bool:
     return bool(value)
 
 
-def _reach_back_hours(prop: Any) -> int:
-    """Hours before the run start that model data in the statistics reach."""
+_HINDCAST = 'hindcast'
+
+_HINDCAST_UNSUPPORTED = (
+    'The model configuration change check does not support hindcast runs '
+    '(hindcast is used only for LOOFS2). To run anyway, use '
+    f'{_IGNORE_FLAG}.')
+
+
+def _checked_whichcasts(prop: Any) -> list[str]:
+    """The run's whichcasts that the check evaluates (all but hindcast)."""
+    return [cast for cast in _run_whichcasts(prop) if cast != _HINDCAST]
+
+
+def _reach_back_hours(prop: Any, whichcast: str) -> int:
+    """Hours before the run start that *whichcast*'s model data reach."""
     hours = PAIRING_LOOKBACK_HOURS
-    if 'forecast_b' in _run_whichcasts(prop):
-        hours = max(hours, forecast_b_max_lead_hours(prop.ofs))
-    if _horizon_skill(prop):
-        fcstlength, _ = get_fcst_hours(prop.ofs)
-        hours = max(hours, int(fcstlength))
+    if whichcast == 'forecast_b':
+        # Fields files use leads up to forecast_b_max_lead_hours. Stations
+        # files keep every cycle's whole forecast and drop repeated times
+        # with keep='last' (intake_scisa), so each time comes from the
+        # latest cycle covering it - up to one cycle period
+        # (nowcast_period_hours) old, which is 24 h for one-cycle OFSs.
+        hours = max(hours, forecast_b_max_lead_hours(prop.ofs),
+                    nowcast_period_hours(prop.ofs))
+        if _horizon_skill(prop):
+            # Horizon skill uses every cycle whose forecast reaches the window.
+            fcstlength, _ = get_fcst_hours(prop.ofs)
+            hours = max(hours, int(fcstlength))
     return hours
 
 
-def _nowcast_shifts(prop: Any) -> list[int]:
-    """The nowcast shift, in hours, for each whichcast of the run."""
-    period = nowcast_period_hours(prop.ofs)
-    casts = _run_whichcasts(prop) or ['']
-    return [period if cast == 'nowcast' else 0 for cast in casts]
+def _nowcast_shift_hours(prop: Any, whichcast: str) -> int:
+    """How much earlier a change is compared for *whichcast*."""
+    return nowcast_period_hours(prop.ofs) if whichcast == 'nowcast' else 0
 
 
-def check_window_start(prop: Any) -> datetime:
+def check_window_start(prop: Any, whichcast: str | None = None) -> datetime:
     """
-    Earliest valid time of model data that reaches the run's statistics.
+    Earliest valid time of model data that reaches the statistics.
 
-    The earliest of, over all whichcasts in the run: the run start minus
-    ``PAIRING_LOOKBACK_HOURS``; for forecast_b, the start minus
-    ``forecast_b_max_lead_hours(ofs)``; with forecast-horizon skill, the
-    start minus the OFS forecast length. forecast_a reaches back no
-    further than the lookback, and so does any other whichcast.
+    For one whichcast: the run start minus ``PAIRING_LOOKBACK_HOURS``,
+    and for forecast_b minus the largest of that, the forecast_b lead,
+    the nowcast period (one cycle period) and, with forecast-horizon
+    skill, the OFS forecast length. With no *whichcast*, the earliest of
+    these over the run's whichcasts.
 
     Parameters
     ----------
@@ -444,6 +467,8 @@ def check_window_start(prop: Any) -> datetime:
         Uses ``ofs``, ``start_date_full`` (``YYYY-MM-DDTHH:MM:SSZ`` or
         ``YYYYMMDD-HH:MM:SS``), ``whichcasts`` (or ``whichcast``) and
         ``horizonskill``.
+    whichcast : str, optional
+        One whichcast; default: all of the run's.
 
     Returns
     -------
@@ -453,10 +478,16 @@ def check_window_start(prop: Any) -> datetime:
     Raises
     ------
     ValueError
-        If ``start_date_full`` is in neither format.
+        If ``start_date_full`` is in neither format, or the whichcast is
+        hindcast (or the run has no other whichcast), which the check does
+        not support.
     """
     start = _parse_run_time(prop.start_date_full)
-    return start - timedelta(hours=_reach_back_hours(prop))
+    casts = [whichcast.lower()] if whichcast else _checked_whichcasts(prop)
+    if not casts or _HINDCAST in casts:
+        raise ValueError('The model configuration change check does not support '
+                         'hindcast; no whichcast to check.')
+    return start - timedelta(hours=max(_reach_back_hours(prop, cast) for cast in casts))
 
 
 def find_config_changes_in_window(
@@ -500,14 +531,17 @@ def find_config_changes_in_window(
 
 
 def _changes_spanned_by_run(prop: Any, changes: Iterable[ConfigChange]) -> list[ConfigChange]:
-    """Union over the run's whichcasts of the matching changes, by time."""
+    """
+    Union of the matches of each checked whichcast, each with its own
+    check start and nowcast shift, in time order.
+    """
     changes = list(changes)
-    check_start = check_window_start(prop)
     end = _parse_run_time(prop.end_date_full)
     matched: dict[ConfigChange, None] = {}
-    for shift in dict.fromkeys(_nowcast_shifts(prop)):
+    for cast in _checked_whichcasts(prop):
         for change in find_config_changes_in_window(
-                prop.ofs, check_start, end, changes, nowcast_shift_hours=shift):
+                prop.ofs, check_window_start(prop, cast), end, changes,
+                nowcast_shift_hours=_nowcast_shift_hours(prop, cast)):
             matched[change] = None
     return sorted(matched, key=lambda change: change.first_cycle_utc)
 
@@ -517,12 +551,13 @@ def suggest_passing_windows(
     """
     Split the requested range into windows that each pass the check.
 
-    A window before a change ends 1 s before the change (before the
-    change minus the nowcast shift, for runs that include nowcast). A
-    window after a change starts late enough that its own check window
-    begins at or after the change, so the lookback and forecast reach-back
-    stay on the new configuration. The gap between the two is left out.
-    Empty windows are dropped.
+    Each window must pass the check of every whichcast in the run. A
+    window before a change ends 1 s before the change (minus the nowcast
+    shift, for runs that include nowcast). A window after a change starts
+    late enough that every whichcast's check window begins at or after
+    the change (minus that whichcast's nowcast shift), so the lookback and
+    forecast reach-back stay on the new configuration. The gap between the
+    two is left out. Empty windows are dropped. Hindcast is not checked.
 
     Parameters
     ----------
@@ -540,10 +575,11 @@ def suggest_passing_windows(
     """
     start = _parse_run_time(prop.start_date_full)
     end = _parse_run_time(prop.end_date_full)
-    reach = timedelta(hours=_reach_back_hours(prop))
-    shifts = _nowcast_shifts(prop)
-    max_shift = timedelta(hours=max(shifts))
-    min_shift = timedelta(hours=min(shifts))
+    casts = _checked_whichcasts(prop)
+    # Per whichcast: (nowcast shift, reach-back).
+    limits = [(timedelta(hours=_nowcast_shift_hours(prop, cast)),
+               timedelta(hours=_reach_back_hours(prop, cast))) for cast in casts]
+    max_shift = max(shift for shift, _ in limits)
     one_second = timedelta(seconds=1)
 
     windows = []
@@ -552,7 +588,8 @@ def suggest_passing_windows(
         before_end = min(end, change.first_cycle_utc - max_shift - one_second)
         if cursor < before_end:
             windows.append((cursor, before_end))
-        cursor = max(cursor, change.first_cycle_utc - min_shift + reach)
+        after_start = max(change.first_cycle_utc - shift + reach for shift, reach in limits)
+        cursor = max(cursor, after_start)
     if cursor < end:
         windows.append((cursor, end))
     return windows
@@ -584,9 +621,10 @@ def validate_assessment_window(prop: Any, logger: Logger, ignore_dates: bool = F
     Stop the run if its window spans a model configuration change.
 
     Looks the run up in the catalog found by ``catalog_path(prop.path)``.
-    A missing or malformed catalog, or a match, logs an error and exits;
-    with *ignore_dates* each of these logs a warning and the run goes on.
-    No match logs one info line.
+    A hindcast run, a missing or malformed catalog, or a match, logs an
+    error and exits; with *ignore_dates* each of these logs a warning and
+    the run goes on (hindcast is then skipped and the other whichcasts are
+    still checked). No match logs one info line.
 
     Parameters
     ----------
@@ -602,9 +640,18 @@ def validate_assessment_window(prop: Any, logger: Logger, ignore_dates: bool = F
     Raises
     ------
     SystemExit
-        With code 1, when the catalog is missing or malformed or the
-        window spans a change, unless *ignore_dates* is set.
+        With code 1, when the run includes hindcast, the catalog is
+        missing or malformed, or the window spans a change, unless
+        *ignore_dates* is set.
     """
+    if _HINDCAST in _run_whichcasts(prop):
+        if not ignore_dates:
+            logger.error('%s Abort!', _HINDCAST_UNSUPPORTED)
+            raise SystemExit(1)
+        logger.warning('%s', _HINDCAST_UNSUPPORTED)
+        if not _checked_whichcasts(prop):
+            return
+
     path = catalog_path(prop.path)
     if not os.path.isfile(path):
         message = (

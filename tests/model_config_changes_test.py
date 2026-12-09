@@ -400,16 +400,17 @@ def _change(when, ofs='cbofs', change_type='mesh', model_version='v4.0.0',
                         source='https://example.gov/notice', date_source='Production log')
 
 
-def _spanned(prop, changes):
+def _spanned(prop, changes, casts=None):
     """Apply the matching rule the way the preflight does: once per
-    whichcast, nowcast shifted by its period, results combined."""
-    check_start = check_window_start(prop)
+    whichcast, each from its own check start, nowcast shifted by its
+    period, results combined."""
     end = mcc._parse_run_time(prop.end_date_full)
     found = []
-    for cast in mcc._run_whichcasts(prop):
+    for cast in casts or mcc._run_whichcasts(prop):
         shift = nowcast_period_hours(prop.ofs) if cast == 'nowcast' else 0
         for change in find_config_changes_in_window(
-                prop.ofs, check_start, end, changes, nowcast_shift_hours=shift):
+                prop.ofs, check_window_start(prop, cast), end, changes,
+                nowcast_shift_hours=shift):
             if change not in found:
                 found.append(change)
     return found
@@ -420,17 +421,37 @@ def _spanned(prop, changes):
 @pytest.mark.parametrize('ofs, whichcasts, horizonskill, hours', [
     ('cbofs', ['forecast_a'], False, 6),           # lookback only
     ('cbofs', ['nowcast'], False, 6),
-    ('cbofs', ['forecast_b'], False, 6),           # f001-f006 = lookback
+    ('cbofs', ['nowcast'], True, 6),               # horizon applies to forecast_b only
+    ('cbofs', ['forecast_b'], False, 6),           # f001-f006, 6 h cycles
     ('wcofs', ['forecast_b'], False, 24),          # f001-f024
+    ('stofs_3d_atl', ['forecast_b'], False, 24),   # one cycle a day
+    ('nyofs', ['forecast_b'], False, 24),
+    ('stofs_3d_atl', ['forecast_a'], False, 6),
     ('wcofs', ['nowcast', 'forecast_a'], False, 6),
     ('cbofs', ['forecast_b'], True, 48),           # horizon: forecast length
     ('wcofs', ['forecast_b'], True, 72),
-    ('loofs2', ['hindcast'], False, 6),            # outside the named three
+    ('stofs_2d_glo', ['nowcast', 'forecast_b'], True, 180),
     ('wcofs', 'nowcast,forecast_b', False, 24),    # unparsed string form
+    ('loofs2', ['hindcast', 'nowcast'], False, 6),  # hindcast is not checked
 ])
 def test_check_window_start(ofs, whichcasts, horizonskill, hours):
     prop = _prop(ofs=ofs, whichcasts=whichcasts, horizonskill=horizonskill)
     assert check_window_start(prop) == START - hours * H
+
+
+@pytest.mark.parametrize('cast, hours', [
+    ('nowcast', 6), ('forecast_a', 6), ('forecast_b', 180)])
+def test_check_window_start_per_whichcast(cast, hours):
+    prop = _prop(ofs='stofs_2d_glo', whichcasts=['nowcast', 'forecast_a', 'forecast_b'],
+                 horizonskill=True)
+    assert check_window_start(prop, cast) == START - hours * H
+
+
+@pytest.mark.parametrize('whichcasts, cast', [
+    (['hindcast'], None), (['hindcast', 'nowcast'], 'hindcast')])
+def test_check_window_start_rejects_hindcast(whichcasts, cast):
+    with pytest.raises(ValueError, match='does not support hindcast'):
+        check_window_start(_prop(ofs='loofs2', whichcasts=whichcasts), cast)
 
 
 def test_check_window_start_falls_back_to_single_whichcast():
@@ -485,6 +506,22 @@ def test_forecast_b_reach_back_wcofs():
     assert _spanned(_prop(ofs='wcofs', whichcasts=['forecast_a']), [change]) == []
 
 
+@pytest.mark.parametrize('ofs', ['stofs_3d_atl', 'stofs_3d_pac', 'nyofs'])
+def test_forecast_b_reach_back_one_cycle_ofs(ofs):
+    """Stations files: a forecast_b time can come from a cycle up to one
+    cycle period (24 h here) old, so the reach-back is 24 h, not 6 h."""
+    inside = _change(START - 20 * H, ofs=ofs)
+    outside = _change(START - 24 * H, ofs=ofs, change_type='datum')
+    assert _spanned(_prop(ofs=ofs, whichcasts=['forecast_b']), [outside, inside]) == [inside]
+    assert _spanned(_prop(ofs=ofs, whichcasts=['forecast_a']), [inside]) == []
+
+
+def test_forecast_b_reach_back_wcofs_boundary():
+    inside = _change(START - 24 * H + S, ofs='wcofs')
+    outside = _change(START - 24 * H, ofs='wcofs', change_type='datum')
+    assert _spanned(_prop(ofs='wcofs', whichcasts=['forecast_b']), [outside, inside]) == [inside]
+
+
 def test_forecast_b_reach_back_default_six_hours():
     inside, outside = _change(START - 5 * H), _change(START - 7 * H, change_type='datum')
     assert _spanned(_prop(whichcasts=['forecast_b']), [outside, inside]) == [inside]
@@ -508,6 +545,20 @@ def test_nowcast_shift():
     # One-cycle OFS: 24 h shift.
     late = _change(END + 20 * H, ofs='wcofs')
     assert _spanned(_prop(ofs='wcofs', whichcasts=['nowcast']), [late]) == [late]
+
+
+def test_horizon_reach_back_flags_forecast_b_only():
+    """nowcast + forecast_b + horizon skill on STOFS-2D-Global: a change
+    between start - 180 h and start - 6 h is reached only by the horizon
+    forecasts, so only forecast_b flags it."""
+    prop = _prop(ofs='stofs_2d_glo', whichcasts=['nowcast', 'forecast_b'], horizonskill=True)
+    change = _change(START - 100 * H, ofs='stofs_2d_glo')
+    assert _spanned(prop, [change], casts=['forecast_b']) == [change]
+    assert _spanned(prop, [change], casts=['nowcast']) == []
+    assert mcc._changes_spanned_by_run(prop, [change]) == [change]
+    # Without horizon skill neither whichcast reaches it.
+    prop.horizonskill = False
+    assert mcc._changes_spanned_by_run(prop, [change]) == []
 
 
 def test_find_with_shift_directly():
@@ -535,11 +586,13 @@ def test_several_changes_in_one_window():
 # --- suggested windows -----------------------------------------------------
 
 def _assert_windows_pass(prop, changes, windows):
+    """Every window passes the check of every whichcast in the run."""
     for start, end in windows:
         assert start < end
         sub = _prop(ofs=prop.ofs, start=start, end=end, whichcasts=prop.whichcasts,
                     horizonskill=prop.horizonskill)
-        assert _spanned(sub, changes) == [], (start, end)
+        for cast in mcc._checked_whichcasts(sub):
+            assert _spanned(sub, changes, casts=[cast]) == [], (cast, start, end)
         assert mcc._changes_spanned_by_run(sub, changes) == []
 
 
@@ -559,10 +612,13 @@ def test_suggested_windows_single_change():
     ('cbofs', ['forecast_b'], True),
     ('wcofs', ['nowcast', 'forecast_b'], False),
     ('wcofs', ['forecast_b'], False),
-    ('loofs2', ['hindcast'], False),
+    ('stofs_3d_atl', ['forecast_b'], False),
+    ('stofs_3d_atl', ['nowcast', 'forecast_a'], False),
+    ('stofs_2d_glo', ['nowcast', 'forecast_b'], True),
+    ('cbofs', ['nowcast', 'forecast_a', 'forecast_b'], True),
 ])
 @pytest.mark.parametrize('offsets', [
-    [24], [1], [47], [0], [-3], [10, 30], [10, 11], [5, 25, 40],
+    [24], [1], [47], [0], [-3], [-100], [10, 30], [10, 11], [5, 25, 40],
 ])
 def test_suggested_windows_pass(ofs, whichcasts, horizonskill, offsets):
     start, end = START, START + 48 * H
@@ -711,6 +767,53 @@ def test_validate_malformed_catalog_with_ignore_warns(tmp_path, caplog):
     assert validate_assessment_window(_prop(path=path), LOGGER, ignore_dates=True) is None
     (warning,) = _records(caplog, logging.WARNING)
     assert 'line 2:' in warning and 'Skipping' in warning
+
+
+HINDCAST_MESSAGE = (
+    'The model configuration change check does not support hindcast runs '
+    '(hindcast is used only for LOOFS2). To run anyway, use '
+    '--Ignore_Model_Config_Change_Dates.')
+
+
+@pytest.mark.parametrize('whichcasts', [['hindcast'], ['nowcast', 'hindcast']])
+def test_validate_hindcast_aborts_before_reading_the_catalog(no_catalog, caplog, whichcasts):
+    work, _ = no_catalog   # a missing catalog would give a different error
+    with pytest.raises(SystemExit) as excinfo:
+        validate_assessment_window(_prop(ofs='loofs2', path=work, whichcasts=whichcasts),
+                                   LOGGER)
+    assert excinfo.value.code == 1
+    assert _records(caplog, logging.ERROR) == [HINDCAST_MESSAGE + ' Abort!']
+
+
+def test_validate_hindcast_only_with_ignore_warns_and_skips(no_catalog, caplog):
+    work, _ = no_catalog
+    prop = _prop(ofs='loofs2', path=work, whichcasts=['hindcast'])
+    assert validate_assessment_window(prop, LOGGER, ignore_dates=True) is None
+    assert _records(caplog, logging.WARNING) == [HINDCAST_MESSAGE]
+    assert _records(caplog, logging.ERROR) == []
+
+
+def test_validate_hindcast_with_ignore_still_checks_other_whichcasts(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    # Reached by nowcast (its shifted time is inside the window).
+    path = _catalog_dir(tmp_path, _row(ofs='loofs2', first_cycle_utc='2025-01-11T00:00:00Z'))
+    prop = _prop(ofs='loofs2', path=path, whichcasts=['hindcast', 'nowcast'])
+    assert validate_assessment_window(prop, LOGGER, ignore_dates=True) is None
+    assert _records(caplog, logging.ERROR) == []
+    hindcast_warning, match_warning = _records(caplog, logging.WARNING)
+    assert hindcast_warning == HINDCAST_MESSAGE
+    assert 'spans a model configuration change for LOOFS2' in match_warning
+    assert 'overridden' in match_warning
+
+
+def test_validate_hindcast_with_ignore_and_no_other_match(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    path = _catalog_dir(tmp_path, _row(ofs='loofs2', first_cycle_utc='2025-06-01T00:00:00Z'))
+    prop = _prop(ofs='loofs2', path=path, whichcasts=['hindcast', 'forecast_b'])
+    validate_assessment_window(prop, LOGGER, ignore_dates=True)
+    assert _records(caplog, logging.WARNING) == [HINDCAST_MESSAGE]
+    (info,) = _records(caplog, logging.INFO)
+    assert info.startswith('No model configuration change for LOOFS2')
 
 
 def test_check_names_are_exported():
