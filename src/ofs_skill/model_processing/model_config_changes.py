@@ -57,9 +57,10 @@ model_version
 description
     One line, shown to users in the error message.
 source
-    URL of the notice or documentation describing the change.
+    URL of the notice or documentation describing the change; may be
+    blank.
 date_source
-    Where the actual implementation date was confirmed.
+    Where the actual implementation date was confirmed; may be blank.
 
 Rows are sorted by ``(ofs, first_cycle_utc)``, and no
 ``(ofs, first_cycle_utc, change_type)`` combination appears twice. A
@@ -114,8 +115,6 @@ _TIME_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 # exact layout is checked first and strptime then checks the values.
 _TIME_LAYOUT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 
-_REQUIRED_TEXT = ('description', 'source', 'date_source')
-
 
 class ModelConfigCatalogError(ValueError):
     """
@@ -146,9 +145,11 @@ class ConfigChange:
     description : str
         One-line description, shown to users.
     source : str
-        URL of the notice or documentation describing the change.
+        URL of the notice or documentation describing the change; an
+        empty string when the catalog leaves it blank.
     date_source : str
-        Where the actual implementation date was confirmed.
+        Where the actual implementation date was confirmed; an empty
+        string when the catalog leaves it blank.
     """
 
     ofs: str
@@ -342,9 +343,8 @@ def _parse_row(fields: list[str], path: str, line: int) -> ConfigChange:
             f'change_type {change_type!r} must be one of '
             f'{", ".join(sorted(CHANGE_TYPES))}')
 
-    for column in _REQUIRED_TEXT:
-        if not row[column].strip():
-            raise _problem(path, line, f'{column} is empty')
+    if not row['description'].strip():
+        raise _problem(path, line, 'description is empty')
 
     # The description is shown to users as one line of an error message.
     if '\n' in row['description'] or '\r' in row['description']:
@@ -605,14 +605,20 @@ def _catalog_locations(base_path: Any) -> list[str]:
 
 
 def _format_change_details(changes: Iterable[ConfigChange]) -> str:
-    """One indented block per change: the catalog row, then its source."""
+    """
+    One indented block per change: the catalog row, then a ``Source:``
+    line when the change has a source.
+    """
     blocks = []
     for change in changes:
         fields = [_format_time(change.first_cycle_utc), change.change_type]
         if change.model_version.strip():
             fields.append(change.model_version)
         fields.append(change.description)
-        blocks.append('  ' + '  '.join(fields) + f'\n    Source: {change.source}')
+        block = '  ' + '  '.join(fields)
+        if change.source.strip():
+            block += f'\n    Source: {change.source}'
+        blocks.append(block)
     return '\n'.join(blocks)
 
 

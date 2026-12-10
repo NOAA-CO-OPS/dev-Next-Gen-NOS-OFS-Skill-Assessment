@@ -260,11 +260,10 @@ def test_change_type_must_be_known(tmp_path, change_type):
     _assert_fails(path, 3, f'change_type {change_type!r} must be one of')
 
 
-@pytest.mark.parametrize('column', ['description', 'source', 'date_source'])
 @pytest.mark.parametrize('value', ['', '   '])
-def test_required_text_columns_must_be_non_empty(tmp_path, column, value):
-    path = _write(tmp_path, ROW_CBOFS_MESH, _row(**{column: value}))
-    _assert_fails(path, 3, f'{column} is empty')
+def test_description_must_be_non_empty(tmp_path, value):
+    path = _write(tmp_path, ROW_CBOFS_MESH, _row(description=value))
+    _assert_fails(path, 3, 'description is empty')
 
 
 @pytest.mark.parametrize('line_break', ['\n', '\r', '\r\n'])
@@ -290,6 +289,13 @@ def test_line_numbers_after_a_multi_line_field(tmp_path):
 def test_model_version_may_be_blank(tmp_path):
     changes = load_model_config_changes(_write(tmp_path, _row(model_version='')))
     assert changes[0].model_version == ''
+
+
+def test_source_and_date_source_may_be_blank(tmp_path):
+    changes = load_model_config_changes(
+        _write(tmp_path, _row(source='', date_source='')))
+    assert changes[0].source == ''
+    assert changes[0].date_source == ''
 
 
 def test_rows_must_be_sorted_by_ofs(tmp_path):
@@ -697,6 +703,27 @@ def test_validate_aborts_on_match(tmp_path, caplog):
         '  2025-01-10T00:00:00Z to 2025-01-10T23:59:59Z\n'
         '  2025-01-11T06:00:00Z to 2025-01-12T00:00:00Z\n'
         'To run anyway, use --Ignore_Model_Config_Change_Dates. Abort!')
+
+
+def test_validate_abort_message_omits_blank_source(tmp_path, caplog):
+    path = _catalog_dir(
+        tmp_path, 'cbofs,2025-01-11T00:00:00Z,mesh,v4.0.0,New 3D mesh,,')
+    with pytest.raises(SystemExit):
+        validate_assessment_window(_prop(path=path), LOGGER)
+    (message,) = _records(caplog, logging.ERROR)
+    assert 'Source' not in message
+    assert ('configuration change for CBOFS:\n'
+            '  2025-01-11T00:00:00Z  mesh  v4.0.0  New 3D mesh\n'
+            'Split the assessment window') in message
+
+
+def test_validate_override_warning_omits_blank_source(tmp_path, caplog):
+    path = _catalog_dir(tmp_path, _row(ofs='cbofs', first_cycle_utc='2025-01-11T00:00:00Z',
+                                       source='', date_source=''))
+    validate_assessment_window(_prop(path=path), LOGGER, ignore_dates=True)
+    (warning,) = _records(caplog, logging.WARNING)
+    assert 'Source' not in warning
+    assert '  2025-01-11T00:00:00Z  mesh  v1.0.0  Desc\nThe model configuration' in warning
 
 
 def test_validate_abort_without_passing_window(tmp_path, caplog):
