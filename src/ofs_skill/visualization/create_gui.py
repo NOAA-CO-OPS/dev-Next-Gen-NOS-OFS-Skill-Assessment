@@ -181,6 +181,8 @@ def create_gui(parser, runner=None):
             ('Currents bins CSV',  av.Currents_Bins_Csv or '(none)'),
             ('Pre-check model files',
                 'Enabled' if av.Disable_Model_File_Check else 'Disabled'),
+            ('Ignore model config change dates',
+                'Yes' if av.Ignore_Model_Config_Change_Dates else 'No'),
         ]
 
     def _show_summary_confirmation() -> bool:
@@ -393,6 +395,10 @@ def create_gui(parser, runner=None):
         args_values.Currents_Bins_Csv = None
         # Mirrors argparse: True means the model-file pre-check is performed.
         args_values.Disable_Model_File_Check = True
+        # Honoured here too: otherwise a Quick Run that spans a change, or
+        # any LOOFS2 Quick Run (always hindcast), could never proceed.
+        args_values.Ignore_Model_Config_Change_Dates = (
+            ignore_config_changes_var.get())
         args_values.config = config_path_var.get().strip() or None
 
         _launch()
@@ -521,6 +527,8 @@ def create_gui(parser, runner=None):
         # GUI variable is named for clarity; the namespace attribute keeps
         # the argparse name. True means the model-file pre-check runs.
         args_values.Disable_Model_File_Check = enable_file_check_var.get()
+        args_values.Ignore_Model_Config_Change_Dates = (
+            ignore_config_changes_var.get())
 
         if error is None:
             # Show a summary preview so the user can review their inputs
@@ -678,6 +686,7 @@ def create_gui(parser, runner=None):
         horizon_var.set(False)
         cb_var.set('')
         enable_file_check_var.set(True)
+        ignore_config_changes_var.set(False)
 
         _clear_invalid()
         _dates_touched[0] = False
@@ -1159,8 +1168,8 @@ def create_gui(parser, runner=None):
     # === Advanced ====================================================
     # Collapsed by default — most runs only need the General/Time/
     # Whichcasts/Datums/Stations sections above. Click the title to
-    # reveal currents-bins CSV, forecast-horizon skill, and the
-    # pre-check toggle.
+    # reveal currents-bins CSV, forecast-horizon skill, the pre-check
+    # toggle and the model configuration change override.
     adv_outer, adv_frame = _collapsible_section('Advanced', expanded=False)
     adv_outer.grid(row=section_row, column=0, columnspan=4,
                    sticky='ew', padx=theme.section_padx, pady=theme.section_pady)
@@ -1214,6 +1223,17 @@ def create_gui(parser, runner=None):
     ttk.Radiobutton(adv_frame, text='Yes (default)',
                     variable=enable_file_check_var, value=True).grid(
         row=2, column=2, sticky='w', padx=padx, pady=pady)
+
+    # Model configuration change check, --Ignore_Model_Config_Change_Dates
+    ignore_config_changes_var = tk.BooleanVar(value=False)
+    _label(adv_frame, 'Model configuration change check',
+           help_text='Do not stop the run when the assessment window spans a model '
+                     'configuration change listed in conf/model_config_changes.csv; '
+                     'the changes are still logged as warnings.').grid(
+        row=3, column=0, sticky='w', padx=padx, pady=pady)
+    ttk.Checkbutton(adv_frame, text='Ignore model configuration change dates',
+                    variable=ignore_config_changes_var).grid(
+        row=3, column=1, columnspan=2, sticky='w', padx=padx, pady=pady)
 
     # === Submit ======================================================
     # Bottom action row: Reset on the left (less destructive emphasis),
