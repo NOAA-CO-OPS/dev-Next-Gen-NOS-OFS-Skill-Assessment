@@ -375,6 +375,11 @@ _RUN_TIME_FORMATS = ('%Y-%m-%dT%H:%M:%SZ', '%Y%m%d-%H:%M:%S')
 
 _IGNORE_FLAG = '--Ignore_Model_Config_Change_Dates'
 
+# How to override, for the CLI and the GUIs, in the stop messages.
+_OVERRIDE_HINT = (
+    f'{_IGNORE_FLAG} (or, in the GUI, tick "Ignore model configuration '
+    'change dates" under Advanced)')
+
 
 def _parse_run_time(value: Any) -> datetime:
     """Parse a run start/end in either pipeline format, as aware UTC."""
@@ -419,7 +424,7 @@ _HINDCAST = 'hindcast'
 
 _HINDCAST_UNSUPPORTED = (
     'The model configuration change check is not yet adapted to handle '
-    f'hindcast runs. Try again using {_IGNORE_FLAG}.')
+    f'hindcast runs. Try again using {_OVERRIDE_HINT}.')
 
 
 def _checked_whichcasts(prop: Any) -> list[str]:
@@ -715,5 +720,5 @@ def validate_assessment_window(prop: Any, logger: Logger, ignore_dates: bool = F
             'No part of this assessment window avoids the change; choose dates '
             'entirely before or after it.')
     logger.error(
-        '%s\n%s\nTo run anyway, use %s. Abort!', heading, suggestion, _IGNORE_FLAG)
+        '%s\n%s\nTo run anyway, use %s. Abort!', heading, suggestion, _OVERRIDE_HINT)
     raise SystemExit(1)

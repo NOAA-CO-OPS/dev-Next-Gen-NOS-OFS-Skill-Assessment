@@ -136,7 +136,8 @@ def main(argv=None):
         action='store_true',
         help='Do not stop the run when the assessment window spans a model '
         'configuration change listed in conf/model_config_changes.csv; the '
-        'changes are still logged as warnings.')
+        'changes are still logged as warnings. Required for hindcast runs '
+        '(e.g. all LOOFS2 runs), which the check does not yet support.')
     parser.add_argument(
         '-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')

@@ -1229,7 +1229,9 @@ def create_gui(parser, runner=None):
     _label(adv_frame, 'Model configuration change check',
            help_text='Do not stop the run when the assessment window spans a model '
                      'configuration change listed in conf/model_config_changes.csv; '
-                     'the changes are still logged as warnings.').grid(
+                     'the changes are still logged as warnings. Required for '
+                     'hindcast runs (e.g. all LOOFS2 runs), which the check '
+                     'does not yet support.').grid(
         row=3, column=0, sticky='w', padx=padx, pady=pady)
     ttk.Checkbutton(adv_frame, text='Ignore model configuration change dates',
                     variable=ignore_config_changes_var).grid(

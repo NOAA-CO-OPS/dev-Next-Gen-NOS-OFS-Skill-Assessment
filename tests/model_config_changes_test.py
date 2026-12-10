@@ -702,7 +702,8 @@ def test_validate_aborts_on_match(tmp_path, caplog):
         'Split the assessment window at the configuration-change date, e.g.:\n'
         '  2025-01-10T00:00:00Z to 2025-01-10T23:59:59Z\n'
         '  2025-01-11T06:00:00Z to 2025-01-12T00:00:00Z\n'
-        'To run anyway, use --Ignore_Model_Config_Change_Dates. Abort!')
+        'To run anyway, use --Ignore_Model_Config_Change_Dates (or, in the GUI, '
+        'tick "Ignore model configuration change dates" under Advanced). Abort!')
 
 
 def test_validate_abort_message_omits_blank_source(tmp_path, caplog):
@@ -798,7 +799,8 @@ def test_validate_malformed_catalog_with_ignore_warns(tmp_path, caplog):
 
 HINDCAST_MESSAGE = (
     'The model configuration change check is not yet adapted to handle '
-    'hindcast runs. Try again using --Ignore_Model_Config_Change_Dates.')
+    'hindcast runs. Try again using --Ignore_Model_Config_Change_Dates (or, in the '
+    'GUI, tick "Ignore model configuration change dates" under Advanced).')
 
 
 @pytest.mark.parametrize('whichcasts', [['hindcast'], ['nowcast', 'hindcast']])
