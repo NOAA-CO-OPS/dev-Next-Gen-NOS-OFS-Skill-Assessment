@@ -5,7 +5,9 @@ by evaluating them on a shared set of overlapping stations. The workflow include
 1. Identifying overlapping stations via shapefile intersection.
 2. Isolating the assessment to only those overlapping stations by copying
    the restricted inventory and clearing binary caches.
-3. Running 1D skill assessments (`create_1dplot`) for both models.
+3. Running 1D skill assessments (`create_1dplot`) for both models (or skipping
+   any model whose required 1D output files are already present when `-skip`
+   is specified).
 4. Generating comparative Plotly time series for paired variables.
 5. Generating Plotly statistical comparisons (RMSE, Bias, Central Frequency)
    across all stations, including interactive Map views with dropdowns.
@@ -19,7 +21,9 @@ import glob
 import logging.config
 import math
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 
 import pandas as pd
@@ -28,6 +32,27 @@ from plotly.subplots import make_subplots
 
 from ofs_skill.model_processing import check_model_files, model_properties
 from ofs_skill.utils import cache_manifest
+
+_VAR_MAP = {
+    'water_level': 'wl',
+    'water_temperature': 'temp',
+    'salinity': 'salt',
+    'currents': 'cu',
+}
+
+_CAST_KEYWORDS = {
+    'nowcast': 'Nowcast',
+    'forecast_b': 'Forecast (B)',
+    'forecast_a': 'Forecast (A)',
+    'hindcast': 'Hindcast',
+}
+
+_TRUTHY_FLAGS = {'true', '1', '1.0', 'yes', 't'}
+
+_FILETYPE_LABELS = {
+    'stations': 'station files',
+    'fields': 'field files',
+}
 
 
 class MockProp:  # pylint: disable=too-few-public-methods
@@ -47,6 +72,26 @@ def _extract_scalar(val):
         return float(val)
     except (ValueError, TypeError, IndexError, AttributeError):
         return 0.0
+
+
+def _normalize_iso_date(value):
+    """Canonicalize date strings to uppercase ISO format for comparison."""
+    if value is None:
+        return None
+    text = str(value).strip().upper()
+    if len(text) == 17 and text[8] == '-':
+        return f'{text[:4]}-{text[4:6]}-{text[6:8]}T{text[9:]}Z'
+    return text
+
+
+def _format_run_command(argv=None):
+    """Format the CLI invocation string for logging at the top of the run log."""
+    tokens = list(sys.argv if argv is None else argv)
+    exe = os.path.basename(sys.executable or 'python')
+    full_tokens = [exe, *tokens] if tokens else [exe]
+    if os.name == 'nt':
+        return subprocess.list2cmdline(full_tokens)
+    return shlex.join(full_tokens)
 
 
 def fetch_error_range(short_var, base_path, logger):
@@ -96,19 +141,41 @@ def fetch_error_range(short_var, base_path, logger):
 
 
 def _resolve_model_keys(ofs1, ofs2, filetype1, filetype2):
-    """Resolve legend names and column suffixes for model identifiers."""
-    ofs1_key = ofs1
-    ofs2_key = ofs2
-    ofs1_name = ofs1.upper()
-    ofs2_name = ofs2.upper()
+    """Resolve column/file keys, full model+filetype labels, and compact names."""
+    ofs1_key = f'{ofs1}_{filetype1}' if ofs1 == ofs2 else ofs1
+    ofs2_key = f'{ofs2}_{filetype2}' if ofs1 == ofs2 else ofs2
 
-    if ofs1 == ofs2:
-        ofs1_key = f'{ofs1}_{filetype1}'
-        ofs2_key = f'{ofs2}_{filetype2}'
-        ofs1_name = f'{ofs1.upper()} ({filetype1})'
-        ofs2_name = f'{ofs2.upper()} ({filetype2})'
+    ft1_label = _FILETYPE_LABELS.get(filetype1.lower(), filetype1)
+    ft2_label = _FILETYPE_LABELS.get(filetype2.lower(), filetype2)
 
-    return ofs1_key, ofs2_key, ofs1_name, ofs2_name
+    ofs1_label = f'{ofs1.upper()} ({ft1_label})'
+    ofs2_label = f'{ofs2.upper()} ({ft2_label})'
+
+    ofs1_short = ofs1_label if ofs1 == ofs2 else ofs1.upper()
+    ofs2_short = ofs2_label if ofs1 == ofs2 else ofs2.upper()
+
+    return ofs1_key, ofs2_key, ofs1_label, ofs2_label, ofs1_short, ofs2_short
+
+
+def _filter_stations_for_variable(inventory, station_col, short_var, all_stations):
+    """Filter overlap inventory stations using the variable's `has_<short_var>` flag."""
+    flag_col = f'has_{short_var}'
+    if flag_col not in inventory.columns:
+        return all_stations
+
+    has_var_mask = (
+        inventory[flag_col]
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .isin(_TRUTHY_FLAGS)
+    )
+    return (
+        inventory.loc[has_var_mask, station_col]
+        .astype(str)
+        .unique()
+        .tolist()
+    )
 
 
 def _extract_cu_depth_bins(found_ofs1, prefix, suffix):
@@ -147,7 +214,7 @@ def generate_comparisons(
     logger.info('--- Starting Comparison Plotting ---')
 
     try:
-        inventory = pd.read_csv(overlap_csv)
+        inventory = pd.read_csv(overlap_csv, dtype={'ID': str})
         station_col = 'ID' if 'ID' in inventory.columns else inventory.columns[0]
         overlap_stations = inventory[station_col].astype(str).unique().tolist()
     except (KeyError, ValueError, OSError, pd.errors.EmptyDataError) as err:
@@ -164,21 +231,30 @@ def generate_comparisons(
     visual_dir = os.path.join(home_path, data_dir, visual_dir_name, 'comparisons')
     os.makedirs(visual_dir, exist_ok=True)
 
-    vars_to_process = var_selection.split(',')
-    casts_to_process = [c.strip() for c in whichcasts.split(',')]
+    ofs1_key, ofs2_key, ofs1_label, ofs2_label, _, _ = _resolve_model_keys(
+        ofs1, ofs2, filetype1, filetype2
+    )
+
+    vars_to_process = [v.strip() for v in var_selection.split(',') if v.strip()]
+    casts_to_process = [c.strip() for c in whichcasts.split(',') if c.strip()]
 
     generated_any_plots = False
 
     for var in vars_to_process:
-        var = var.strip()
         display_var = var.replace('_', ' ').title()
-        var_map = {
-            'water_level': 'wl',
-            'water_temperature': 'temp',
-            'salinity': 'salt',
-            'currents': 'cu',
-        }
-        short_var = var_map.get(var, var)
+        short_var = _VAR_MAP.get(var, var)
+
+        var_stations = _filter_stations_for_variable(
+            inventory, station_col, short_var, overlap_stations
+        )
+        if not var_stations:
+            logger.info(
+                'No overlapping inventory stations flagged with has_%s=True; '
+                'skipping %s time series comparisons.',
+                short_var,
+                var,
+            )
+            continue
 
         if short_var == 'wl':
             y_title = f'Water Level<br>(<i>meters {datum}</i>)'
@@ -232,29 +308,46 @@ def generate_comparisons(
             cast_file = cast.lower()
             cast_title = cast_file.replace('_b', '')
 
-            for station in overlap_stations:
+            for station in var_stations:
                 if short_var == 'cu':
                     ofs1_wildcard = os.path.join(
                         pair_dir,
                         f'{ofs1}_{short_var}_{station}_*_{cast}_{filetype1}_pair.int',
                     )
+                    ofs2_wildcard = os.path.join(
+                        pair_dir,
+                        f'{ofs2}_{short_var}_{station}_*_{cast}_{filetype2}_pair.int',
+                    )
                     found_ofs1 = glob.glob(ofs1_wildcard)
+                    found_ofs2 = glob.glob(ofs2_wildcard)
 
-                    if not found_ofs1:
+                    if not found_ofs1 or not found_ofs2:
+                        missing_models = []
+                        if not found_ofs1:
+                            missing_models.append(ofs1_label)
+                        if not found_ofs2:
+                            missing_models.append(ofs2_label)
                         logger.warning(
-                            'Missing %s pair files for station %s, cast %s, file type %s. Skipping.',
-                            ofs1,
-                            station,
+                            'Missing %s (%s) pair files for station %s: '
+                            'missing in %s. Skipping.',
+                            short_var,
                             cast,
-                            filetype1,
+                            station,
+                            ' and '.join(missing_models),
                         )
                         continue
 
-                    depth_bins = _extract_cu_depth_bins(
+                    bins_ofs1 = _extract_cu_depth_bins(
                         found_ofs1,
                         prefix=f'{ofs1}_{short_var}_{station}_',
                         suffix=f'_{cast}_',
                     )
+                    bins_ofs2 = _extract_cu_depth_bins(
+                        found_ofs2,
+                        prefix=f'{ofs2}_{short_var}_{station}_',
+                        suffix=f'_{cast}_',
+                    )
+                    depth_bins = list(dict.fromkeys(bins_ofs1 + bins_ofs2))
                 else:
                     depth_bins = ['']
 
@@ -293,9 +386,18 @@ def generate_comparisons(
                     ofs2_files = glob.glob(ofs2_pattern)
 
                     if not ofs1_files or not ofs2_files:
+                        missing_models = []
+                        if not ofs1_files:
+                            missing_models.append(ofs1_label)
+                        if not ofs2_files:
+                            missing_models.append(ofs2_label)
                         logger.warning(
-                            'Missing complete pair files for %s. Skipping.',
+                            'Missing %s (%s) pair files for station %s: '
+                            'missing in %s. Skipping.',
+                            short_var,
+                            cast,
                             station_key,
+                            ' and '.join(missing_models),
                         )
                         continue
 
@@ -323,10 +425,6 @@ def generate_comparisons(
                             df1['OFS'] = df1['OFS_SPD'] * 1.943844
                             df2['OBS'] = df2['OBS_SPD'] * 1.943844
                             df2['OFS'] = df2['OFS_SPD'] * 1.943844
-
-                        ofs1_key, ofs2_key, ofs1_name, ofs2_name = _resolve_model_keys(
-                            ofs1, ofs2, filetype1, filetype2
-                        )
 
                         merged = pd.merge(
                             df1[['DateTime', 'OBS', 'OFS']],
@@ -380,7 +478,7 @@ def generate_comparisons(
                             go.Scatter(
                                 x=merged['DateTime'],
                                 y=merged[f'OFS_{ofs1_key}'],
-                                name=ofs1_name,
+                                name=ofs1_label,
                                 mode='lines',
                                 hovertemplate=hover_tmpl,
                                 line=dict(color='#d55e00', width=1.5),
@@ -394,7 +492,7 @@ def generate_comparisons(
                             go.Scatter(
                                 x=merged['DateTime'],
                                 y=merged[f'OFS_{ofs2_key}'],
-                                name=ofs2_name,
+                                name=ofs2_label,
                                 mode='lines',
                                 hovertemplate=hover_tmpl,
                                 line=dict(color='#0072b2', width=1.5),
@@ -454,7 +552,7 @@ def generate_comparisons(
                             go.Scatter(
                                 x=merged['DateTime'],
                                 y=merged[f'Error_{ofs1_key}'],
-                                name=f'{ofs1_name} Error',
+                                name=f'{ofs1_label} Error',
                                 mode='lines',
                                 hovertemplate=hover_tmpl,
                                 line=dict(color='#d55e00', width=1.5),
@@ -469,7 +567,7 @@ def generate_comparisons(
                             go.Scatter(
                                 x=merged['DateTime'],
                                 y=merged[f'Error_{ofs2_key}'],
-                                name=f'{ofs2_name} Error',
+                                name=f'{ofs2_label} Error',
                                 mode='lines',
                                 hovertemplate=hover_tmpl,
                                 line=dict(color='#0072b2', width=1.5),
@@ -484,7 +582,8 @@ def generate_comparisons(
                         ts_title = (
                             f'<b>Time Series Comparison: {station_key} - '
                             f'{display_var} ({cast_title})</b><br>'
-                            f'<span style="font-size:16px">{start_str} to {end_str}</span>'
+                            f'<span style="font-size:15px">{ofs1_label} vs {ofs2_label} | '
+                            f'{start_str} to {end_str}</span>'
                         )
                         fig_ts.update_layout(
                             title=dict(
@@ -510,11 +609,11 @@ def generate_comparisons(
                                 y=1.02,
                                 xanchor='left',
                                 x=0,
-                                font=dict(size=16, color='black'),
+                                font=dict(size=15, color='black'),
                                 itemclick='toggle',
                                 itemdoubleclick=False,
                             ),
-                            margin=dict(t=140, b=120),
+                            margin=dict(t=155, b=120),
                             height=780,
                             width=900,
                         )
@@ -622,47 +721,74 @@ def generate_comparisons(
 
 
 def _add_scatter_corridors(fig, axis_range, safe_x, safe_y):
-    """Add pass corridor rectangles and center safe zone to 1-to-1 scatter figure."""
-    # OFS1 Pass Corridor (Vertical)
-    fig.add_trace(
-        go.Scatter(
-            x=[safe_x[0], safe_x[1], safe_x[1], safe_x[0], safe_x[0]],
-            y=[axis_range[0], axis_range[0], axis_range[1], axis_range[1], axis_range[0]],
-            fill='toself',
-            fillcolor='rgba(200, 200, 200, 0.15)',
-            mode='lines',
-            line=dict(width=0),
-            showlegend=False,
-            hoverinfo='skip',
+    """Add non-overlapping red/yellow/green pass-fail background zones to 1:1 scatter."""
+    red_fill = 'rgba(220, 80, 80, 0.25)'
+    yellow_fill = 'rgba(240, 200, 65, 0.36)'
+    green_fill = 'rgba(70, 185, 105, 0.34)'
+
+    def _add_zone(x0, x1, y0, y1, color, legend_name=None):
+        if x1 <= x0 or y1 <= y0:
+            return
+        fig.add_trace(
+            go.Scatter(
+                x=[x0, x1, x1, x0, x0],
+                y=[y0, y0, y1, y1, y0],
+                fill='toself',
+                fillcolor=color,
+                mode='lines',
+                line=dict(width=0, color='rgba(0,0,0,0)'),
+                name=legend_name or '',
+                showlegend=legend_name is not None,
+                hoverinfo='skip',
+            )
         )
-    )
-    # OFS2 Pass Corridor (Horizontal)
-    fig.add_trace(
-        go.Scatter(
-            x=[axis_range[0], axis_range[1], axis_range[1], axis_range[0], axis_range[0]],
-            y=[safe_y[0], safe_y[0], safe_y[1], safe_y[1], safe_y[0]],
-            fill='toself',
-            fillcolor='rgba(200, 200, 200, 0.15)',
-            mode='lines',
-            line=dict(width=0),
-            showlegend=False,
-            hoverinfo='skip',
-        )
-    )
-    # Center Safe Zone
-    fig.add_trace(
-        go.Scatter(
-            x=[safe_x[0], safe_x[1], safe_x[1], safe_x[0], safe_x[0]],
-            y=[safe_y[0], safe_y[0], safe_y[1], safe_y[1], safe_y[0]],
-            fill='toself',
-            fillcolor='rgba(0, 255, 0, 0.15)',
-            mode='lines',
-            line=dict(width=1, color='green'),
-            showlegend=False,
-            name='Both OFS pass',
-            hoverinfo='skip',
-        )
-    )
+
+    ax0, ax1 = axis_range[0], axis_range[1]
+    sx0, sx1 = max(ax0, safe_x[0]), min(ax1, safe_x[1])
+    sy0, sy1 = max(ax0, safe_y[0]), min(ax1, safe_y[1])
+
+    # 1. Both Fail zones (reddish corners outside the pass cross)
+    both_fail_boxes = [
+        (ax0, sx0, ax0, sy0),
+        (sx1, ax1, ax0, sy0),
+        (ax0, sx0, sy1, ax1),
+        (sx1, ax1, sy1, ax1),
+    ]
+    shown_red = False
+    for bx0, bx1, by0, by1 in both_fail_boxes:
+        if bx1 > bx0 and by1 > by0:
+            _add_zone(
+                bx0,
+                bx1,
+                by0,
+                by1,
+                red_fill,
+                legend_name=None if shown_red else 'Both Fail',
+            )
+            shown_red = True
+
+    # 2. One Passes / One Fails arms of the cross (yellowish, excluding center square)
+    one_pass_boxes = [
+        (sx0, sx1, ax0, sy0),
+        (sx0, sx1, sy1, ax1),
+        (ax0, sx0, sy0, sy1),
+        (sx1, ax1, sy0, sy1),
+    ]
+    shown_yellow = False
+    for bx0, bx1, by0, by1 in one_pass_boxes:
+        if bx1 > bx0 and by1 > by0:
+            _add_zone(
+                bx0,
+                bx1,
+                by0,
+                by1,
+                yellow_fill,
+                legend_name=None if shown_yellow else 'One Passes, One Fails',
+            )
+            shown_yellow = True
+
+    # 3. Center Safe Zone (green, no border outline)
+    _add_zone(sx0, sx1, sy0, sy1, green_fill, legend_name='Both Pass')
 
 
 def _add_scatter_annotations(fig, stat_key, ofs1_name, ofs2_name, stat_display):
@@ -678,7 +804,6 @@ def _add_scatter_annotations(fig, stat_key, ofs1_name, ofs2_name, stat_display):
             yanchor='top',
             showarrow=False,
             font=dict(family='Open Sans', size=14, color='black'),
-            bgcolor='rgba(255, 255, 255, 0.8)',
             borderwidth=0,
         )
         fig.add_annotation(
@@ -691,7 +816,6 @@ def _add_scatter_annotations(fig, stat_key, ofs1_name, ofs2_name, stat_display):
             yanchor='bottom',
             showarrow=False,
             font=dict(family='Open Sans', size=14, color='black'),
-            bgcolor='rgba(255, 255, 255, 0.8)',
             borderwidth=0,
         )
         return
@@ -738,7 +862,6 @@ def _add_scatter_annotations(fig, stat_key, ofs1_name, ofs2_name, stat_display):
             yanchor=y_anc,
             showarrow=False,
             font=dict(family='Open Sans', size=anno_size, color='black'),
-            bgcolor='rgba(255, 255, 255, 0.8)',
             borderwidth=0,
         )
 
@@ -772,12 +895,6 @@ def generate_stat_comparisons(
         'currents': 'Current speed',
         'salinity': 'Salinity',
     }
-    cast_keywords = {
-        'nowcast': 'Nowcast',
-        'forecast_b': 'Forecast (B)',
-        'forecast_a': 'Forecast (A)',
-        'hindcast': 'Hindcast',
-    }
 
     logger.info('--- Starting Stats Comparison Plotting (Plotly) ---')
 
@@ -807,8 +924,8 @@ def generate_stat_comparisons(
         sys.exit(1)
 
     try:
-        df1 = pd.read_csv(ofs1_file)
-        df2 = pd.read_csv(ofs2_file)
+        df1 = pd.read_csv(ofs1_file, dtype={'ID': str})
+        df2 = pd.read_csv(ofs2_file, dtype={'ID': str})
 
         if 'source_file' in df1.columns:
             df1 = df1[df1['source_file'].str.contains(filetype1, na=False)]
@@ -818,9 +935,14 @@ def generate_stat_comparisons(
         df1['ID'] = df1['ID'].astype(str)
         df2['ID'] = df2['ID'].astype(str)
 
-        ofs1_key, ofs2_key, ofs1_name, ofs2_name = _resolve_model_keys(
-            ofs1, ofs2, filetype1, filetype2
-        )
+        (
+            ofs1_key,
+            ofs2_key,
+            ofs1_label,
+            ofs2_label,
+            ofs1_short,
+            ofs2_short,
+        ) = _resolve_model_keys(ofs1, ofs2, filetype1, filetype2)
 
         merged = pd.merge(
             df1,
@@ -839,7 +961,7 @@ def generate_stat_comparisons(
             'central_freq': 'Central Frequency',
         }
 
-        vars_to_process_raw = [v.strip() for v in var_selection.split(',')]
+        vars_to_process_raw = [v.strip() for v in var_selection.split(',') if v.strip()]
         vars_to_process = []
         for v in vars_to_process_raw:
             if v == 'water_level':
@@ -852,13 +974,13 @@ def generate_stat_comparisons(
                 vars_to_process.append(v)
 
         vars_to_process = list(dict.fromkeys(vars_to_process))
-        casts_to_process = [c.strip() for c in whichcasts.split(',')]
+        casts_to_process = [c.strip() for c in whichcasts.split(',') if c.strip()]
 
         for var in vars_to_process:
             csv_var = variable_keywords.get(var, var)
 
             for cast in casts_to_process:
-                csv_cast = cast_keywords.get(cast, cast)
+                csv_cast = _CAST_KEYWORDS.get(cast, cast)
                 cast_str = str(cast)
                 cast_file = cast_str.lower()
                 cast_title = cast_file.replace('_b', '')
@@ -953,7 +1075,7 @@ def generate_stat_comparisons(
                             go.Bar(
                                 x=var_data['ID'],
                                 y=var_data[stat1],
-                                name=ofs1_name,
+                                name=ofs1_label,
                                 hovertemplate=bar_hover,
                                 marker_color='#d55e00',
                             )
@@ -962,7 +1084,7 @@ def generate_stat_comparisons(
                             go.Bar(
                                 x=var_data['ID'],
                                 y=var_data[stat2],
-                                name=ofs2_name,
+                                name=ofs2_label,
                                 hovertemplate=bar_hover,
                                 marker_color='#0072b2',
                             )
@@ -1005,8 +1127,10 @@ def generate_stat_comparisons(
                             )
 
                         bar_title = (
-                            f'<b>Station-by-Station {stat_display} Comparison: '
-                            f'{display_var} ({cast_title})</b>'
+                            f'<b>Station-by-Station {stat_display} Comparison '
+                            f'({ofs1_label} vs {ofs2_label}): '
+                            f'{display_var} ({cast_title})</b><br>'
+                            f'<span style="font-size:13px">{start_str} to {end_str}</span>'
                         )
                         fig_bar.update_layout(
                             barmode='group',
@@ -1037,7 +1161,7 @@ def generate_stat_comparisons(
                                 itemclick=False,
                                 itemdoubleclick=False,
                             ),
-                            margin=dict(t=100, b=100),
+                            margin=dict(t=120, b=100),
                             height=550,
                             width=1000,
                         )
@@ -1098,8 +1222,8 @@ def generate_stat_comparisons(
                     fig_stat_scat = go.Figure()
                     stat_scat_hover = (
                         '<b>Station ID:</b> %{customdata}<br><b>'
-                        f'{ofs1_name}:</b> %{{x:.3f}}<br><b>'
-                        f'{ofs2_name}:</b> %{{y:.3f}}<extra></extra>'
+                        f'{ofs1_label}:</b> %{{x:.3f}}<br><b>'
+                        f'{ofs2_label}:</b> %{{y:.3f}}<extra></extra>'
                     )
 
                     s1_num = pd.to_numeric(var_data[stat1], errors='coerce')
@@ -1167,16 +1291,35 @@ def generate_stat_comparisons(
 
                     cat_masks = {
                         'Both Pass': (pass_1 & pass_2, '#009E73'),
-                        f'{ofs1_name} Fails, {ofs2_name} Passes': (
+                        f'{ofs1_short} Fails, {ofs2_short} Passes': (
                             fail_1 & pass_2,
                             '#56B4E9',
                         ),
-                        f'{ofs2_name} Fails, {ofs1_name} Passes': (
+                        f'{ofs2_short} Fails, {ofs1_short} Passes': (
                             pass_1 & fail_2,
                             '#E69F00',
                         ),
                         'Both Fail': (fail_1 & fail_2, '#D55E00'),
                     }
+
+                    valid_scat = var_data[s1_num.notna() & s2_num.notna()]
+                    if not valid_scat.empty:
+                        fig_stat_scat.add_trace(
+                            go.Scatter(
+                                x=valid_scat[stat1],
+                                y=valid_scat[stat2],
+                                mode='markers',
+                                customdata=valid_scat['ID'],
+                                hovertemplate=stat_scat_hover,
+                                name='Stations',
+                                showlegend=True,
+                                marker=dict(
+                                    size=9,
+                                    color='black',
+                                    opacity=0.85,
+                                ),
+                            )
+                        )
 
                     is_first_stat = not any(stat_traces_map.values())
 
@@ -1184,24 +1327,6 @@ def generate_stat_comparisons(
                         if not mask.any():
                             continue
                         subset = var_data[mask]
-
-                        fig_stat_scat.add_trace(
-                            go.Scatter(
-                                x=subset[stat1],
-                                y=subset[stat2],
-                                mode='markers',
-                                customdata=subset['ID'],
-                                hovertemplate=stat_scat_hover,
-                                name=label,
-                                showlegend=True,
-                                marker=dict(
-                                    size=10,
-                                    color=color,
-                                    opacity=0.8,
-                                    line=dict(color='black', width=1),
-                                ),
-                            )
-                        )
 
                         if (
                             lon_col in subset.columns
@@ -1217,8 +1342,8 @@ def generate_stat_comparisons(
                             map_hover = (
                                 '<b>Station ID:</b> %{customdata[0]}'
                                 f'<br><b>Status:</b> {label}'
-                                f'<br><b>{ofs1_name} {stat_display}:</b> %{{customdata[1]:.3f}}'
-                                f'<br><b>{ofs2_name} {stat_display}:</b> %{{customdata[2]:.3f}}'
+                                f'<br><b>{ofs1_label} {stat_display}:</b> %{{customdata[1]:.3f}}'
+                                f'<br><b>{ofs2_label} {stat_display}:</b> %{{customdata[2]:.3f}}'
                                 '<extra></extra>'
                             )
                             fig_map.add_trace(
@@ -1239,15 +1364,15 @@ def generate_stat_comparisons(
                     _add_scatter_annotations(
                         fig_stat_scat,
                         stat_key,
-                        ofs1_name,
-                        ofs2_name,
+                        ofs1_short,
+                        ofs2_short,
                         stat_display,
                     )
 
                     scat_title = (
-                        f'<b>{ofs1_name} vs {ofs2_name} {stat_display}:<br>'
-                        f'{display_var} ({cast_title})</b><br>'
-                        f'<span style="font-size:16px">{start_str} to {end_str}</span>'
+                        f'<b>{ofs1_label} vs {ofs2_label}<br>'
+                        f'{stat_display}: {display_var} ({cast_title})</b><br>'
+                        f'<span style="font-size:15px">{start_str} to {end_str}</span>'
                     )
                     fig_stat_scat.update_layout(
                         title=dict(
@@ -1271,20 +1396,18 @@ def generate_stat_comparisons(
                             orientation='h',
                             yanchor='bottom',
                             y=1.02,
-                            xanchor='left',
-                            x=0,
+                            xanchor='center',
+                            x=0.5,
                             font=dict(size=12, color='black'),
-                            itemclick='toggle',
+                            itemclick=False,
                             itemdoubleclick=False,
-                            entrywidth=0.48,
-                            entrywidthmode='fraction',
                         ),
-                        margin=dict(t=125, b=100),
-                        height=660,
-                        width=650,
+                        margin=dict(t=135, b=100),
+                        height=730,
+                        width=720,
                     )
                     fig_stat_scat.update_xaxes(
-                        title_text=f'{ofs1_name} {stat_display}',
+                        title_text=f'{ofs1.upper()} {stat_display}',
                         range=axis_range,
                         title_font=dict(
                             family='Open Sans', color='black', size=18
@@ -1309,7 +1432,7 @@ def generate_stat_comparisons(
                         zerolinecolor='black',
                     )
                     fig_stat_scat.update_yaxes(
-                        title_text=f'{ofs2_name} {stat_display}',
+                        title_text=f'{ofs2.upper()} {stat_display}',
                         range=axis_range,
                         title_font=dict(
                             family='Open Sans', color='black', size=18
@@ -1358,10 +1481,10 @@ def generate_stat_comparisons(
                                 viz_array[idx] = True
 
                             map_dyn_title = (
-                                f'<b>{ofs1_name} vs {ofs2_name} Comparison Map: '
-                                f'{display_var} ({cast_title})<br>Statistic: '
+                                f'<b>{ofs1_label} vs {ofs2_label} Comparison Map<br>'
+                                f'{display_var} ({cast_title}) - Statistic: '
                                 f'{stat_disp}</b><br>'
-                                f'<span style="font-size:16px">{start_str} to {end_str}</span>'
+                                f'<span style="font-size:15px">{start_str} to {end_str}</span>'
                             )
                             buttons.append(
                                 dict(
@@ -1375,16 +1498,17 @@ def generate_stat_comparisons(
                             )
 
                     map_main_title = (
-                        f'<b>{ofs1_name} vs {ofs2_name} Comparison Map: '
-                        f'{display_var} ({cast_title})<br>Statistic: '
+                        f'<b>{ofs1_label} vs {ofs2_label} Comparison Map<br>'
+                        f'{display_var} ({cast_title}) - Statistic: '
                         f'{first_valid_stat}</b><br>'
-                        f'<span style="font-size:16px">{start_str} to {end_str}</span>'
+                        f'<span style="font-size:15px">{start_str} to {end_str}</span>'
                     )
                     fig_map.update_layout(
                         title=dict(
                             text=map_main_title,
                             font=dict(size=18, color='black', family='Open Sans'),
-                            y=0.98,
+                            y=0.96,
+                            yref='container',
                             x=0.5,
                             xanchor='center',
                             yanchor='top',
@@ -1395,16 +1519,14 @@ def generate_stat_comparisons(
                             zoom=zoom_level,
                         ),
                         legend=dict(
-                            orientation='h',
+                            orientation='v',
                             yanchor='top',
-                            y=-0.05,
-                            xanchor='center',
-                            x=0.5,
+                            y=1.0,
+                            xanchor='left',
+                            x=1.02,
                             font=dict(size=12, color='black'),
                             itemclick='toggle',
                             itemdoubleclick=False,
-                            entrywidth=0.48,
-                            entrywidthmode='fraction',
                         ),
                         updatemenus=[
                             dict(
@@ -1431,9 +1553,9 @@ def generate_stat_comparisons(
                                 font=dict(color='black', size=13),
                             )
                         ],
-                        margin=dict(t=120, b=100, l=40, r=40),
+                        margin=dict(t=115, b=40, l=40, r=40),
                         height=700,
-                        width=800,
+                        width=980,
                     )
                     out_file_map = os.path.join(
                         vis_dir,
@@ -1448,7 +1570,7 @@ def generate_stat_comparisons(
 
 
 def setup_logger(home_path, config_file_arg):
-    """Set up the logger by reading conf/logging.conf."""
+    """Set up the logger by reading conf/logging.conf and log the CLI run command."""
     try:
         # pylint: disable=import-outside-toplevel
         from ofs_skill.obs_retrieval import utils
@@ -1470,6 +1592,7 @@ def setup_logger(home_path, config_file_arg):
 
     logging.config.fileConfig(log_config_file)
     logger = logging.getLogger('root')
+    logger.info('Run command: %s', _format_run_command())
     logger.info('Using config %s', config_file)
     logger.info('Using log config %s', log_config_file)
 
@@ -1478,7 +1601,11 @@ def setup_logger(home_path, config_file_arg):
 
 def run_skill_assessment(ofs_name, filetype, args, logger, create_1dplot):
     """Configure and run create_1dplot for a given OFS."""
-    logger.info('--- Running 1D Plot Assessment for %s ---', ofs_name.upper())
+    logger.info(
+        '--- Running 1D Plot Assessment for %s (%s) ---',
+        ofs_name.upper(),
+        filetype,
+    )
 
     prop = model_properties.ModelProperties()
     prop.ofs = ofs_name.lower()
@@ -1500,9 +1627,121 @@ def run_skill_assessment(ofs_name, filetype, args, logger, create_1dplot):
     create_1dplot(prop, logger)
 
 
-def setup_overlap_inventories(ofs1, ofs2, args, dir_params, logger):
+def _missing_1d_outputs_reason(ofs_name, filetype, overlap_csv, args, dir_params):
+    """Return None if required 1D outputs exist for (ofs_name, filetype), else why not."""
+    data_dir = dir_params.get('data_dir', 'data')
+    skill_dir = dir_params.get('skill_dir', 'skill')
+    stats_dir = os.path.join(
+        args.home_path, data_dir, skill_dir, dir_params.get('stats_dir', 'stats')
+    )
+    pair_dir = os.path.join(
+        args.home_path, data_dir, skill_dir, dir_params.get('1d_pair_dir', '1d_pair')
+    )
+    control_dir = os.path.join(
+        args.home_path, dir_params.get('control_files_dir', 'control_files')
+    )
+
+    stats_csv = os.path.join(stats_dir, f'skill_{ofs_name}_all_{filetype}.csv')
+    if not os.path.isfile(stats_csv):
+        stats_csv = os.path.join(
+            args.home_path, f'skill_{ofs_name}_all_{filetype}.csv'
+        )
+    if not os.path.isfile(stats_csv) or os.path.getsize(stats_csv) == 0:
+        return f'missing summary stats file skill_{ofs_name}_all_{filetype}.csv'
+
+    try:
+        df_stats = pd.read_csv(stats_csv, dtype={'ID': str})
+    except (OSError, ValueError, pd.errors.EmptyDataError) as err:
+        return f'unreadable summary stats file ({err})'
+
+    if 'source_file' in df_stats.columns:
+        df_stats = df_stats[df_stats['source_file'].str.contains(filetype, na=False)]
+    if df_stats.empty:
+        return f'no {filetype} rows in skill_{ofs_name}_all_{filetype}.csv'
+
+    if 'start_date' in df_stats.columns and 'end_date' in df_stats.columns:
+        req_start = _normalize_iso_date(args.start_date)
+        req_end = _normalize_iso_date(args.end_date)
+        recorded_starts = {
+            _normalize_iso_date(v) for v in df_stats['start_date'].dropna()
+        }
+        recorded_ends = {
+            _normalize_iso_date(v) for v in df_stats['end_date'].dropna()
+        }
+        if req_start not in recorded_starts or req_end not in recorded_ends:
+            return (
+                f'stats CSV dates do not match requested window '
+                f'({args.start_date} to {args.end_date})'
+            )
+
+    casts = [c.strip().lower() for c in args.whichcasts.split(',') if c.strip()]
+    variables = [
+        v.strip().lower() for v in args.var_selection.split(',') if v.strip()
+    ]
+
+    if 'type' in df_stats.columns:
+        present_casts = set(df_stats['type'].astype(str))
+        for cast in casts:
+            csv_cast = _CAST_KEYWORDS.get(cast, cast)
+            if csv_cast not in present_casts:
+                return f"cast '{cast}' missing from skill_{ofs_name}_all_{filetype}.csv"
+
+    overlap_df = None
+    if overlap_csv and os.path.isfile(overlap_csv) and os.path.getsize(overlap_csv) > 0:
+        try:
+            overlap_df = pd.read_csv(overlap_csv, dtype={'ID': str})
+        except (OSError, ValueError, pd.errors.EmptyDataError):
+            overlap_df = None
+
+    found_any_pair = False
+    for var in variables:
+        if ofs_name == 'stofs_2d_glo' and var != 'water_level':
+            continue
+        short_var = _VAR_MAP.get(var, var)
+
+        if overlap_df is not None:
+            st_col = (
+                'ID' if 'ID' in overlap_df.columns else overlap_df.columns[0]
+            )
+            all_ids = overlap_df[st_col].astype(str).unique().tolist()
+            expected_ids = _filter_stations_for_variable(
+                overlap_df, st_col, short_var, all_ids
+            )
+            if not expected_ids:
+                continue
+
+        var_pairs = []
+        for cast in casts:
+            pattern = os.path.join(
+                pair_dir,
+                f'{ofs_name}_{short_var}_*_{cast}_{filetype}_pair.int',
+            )
+            var_pairs.extend(glob.glob(pattern))
+
+        if var_pairs:
+            found_any_pair = True
+        else:
+            # If 0 stations matched model nodes for this variable, allow skip only
+            # when the station control file proves the variable was already evaluated.
+            obs_ctl = os.path.join(
+                control_dir, f'{ofs_name}_{short_var}_station.ctl'
+            )
+            if not os.path.isfile(obs_ctl):
+                return f"no paired .int or control files found for variable '{var}'"
+
+    if not found_any_pair:
+        return f'no paired .int files found in {pair_dir}'
+
+    return None
+
+
+def setup_overlap_inventories(
+    ofs1, ofs2, args, dir_params, logger, target_ofses=None
+):
     """Copy overlap inventory to OFS-specific files and invalidate stale caches."""
-    control_dir = os.path.join(args.home_path, dir_params.get('control_files_dir', 'control_files'))
+    control_dir = os.path.join(
+        args.home_path, dir_params.get('control_files_dir', 'control_files')
+    )
     overlap_name = f'{ofs1}_{ofs2}_overlap'
     overlap_csv = os.path.join(control_dir, f'inventory_all_{overlap_name}.csv')
 
@@ -1512,18 +1751,16 @@ def setup_overlap_inventories(ofs1, ofs2, args, dir_params, logger):
         )
         sys.exit(1)
 
-    ofs1_csv = os.path.join(control_dir, f'inventory_all_{ofs1}.csv')
-    ofs2_csv = os.path.join(control_dir, f'inventory_all_{ofs2}.csv')
+    if target_ofses is None:
+        target_ofses = list(dict.fromkeys([ofs1, ofs2]))
 
     logger.info(
-        'Setting %s and %s inventories to overlapping stations only...',
-        ofs1,
-        ofs2,
+        'Setting %s inventory file(s) to overlapping stations only...',
+        ', '.join(target_ofses),
     )
-    shutil.copy2(overlap_csv, ofs1_csv)
-    shutil.copy2(overlap_csv, ofs2_csv)
-
-    for ofs, target_csv in [(ofs1, ofs1_csv), (ofs2, ofs2_csv)]:
+    for ofs in target_ofses:
+        target_csv = os.path.join(control_dir, f'inventory_all_{ofs}.csv')
+        shutil.copy2(overlap_csv, target_csv)
         overlap_sig = cache_manifest.inventory_signature(
             ofs, args.start_date, args.end_date, args.station_owner.split(',')
         )
@@ -1542,17 +1779,22 @@ def setup_overlap_inventories(ofs1, ofs2, args, dir_params, logger):
         if not os.path.exists(c_dir):
             continue
         for f in os.listdir(c_dir):
-            if f.endswith(('.pkl', '.parquet', '.json')) and (
-                f.startswith(ofs1) or f.startswith(ofs2)
+            if f.endswith(('.pkl', '.parquet', '.json')) and any(
+                f.startswith(ofs) for ofs in target_ofses
             ):
                 cached_file = os.path.join(c_dir, f)
                 try:
                     os.remove(cached_file)
-                    logger.info('Deleted cached binary to force rebuild: %s', cached_file)
+                    logger.info(
+                        'Deleted cached binary to force rebuild: %s',
+                        cached_file,
+                    )
                 except OSError as err:
-                    logger.debug('Could not remove cache file %s: %s', cached_file, err)
+                    logger.debug(
+                        'Could not remove cache file %s: %s', cached_file, err
+                    )
 
-    for ofs in [ofs1, ofs2]:
+    for ofs in target_ofses:
         sig = cache_manifest.inventory_signature(
             ofs, args.start_date, args.end_date, args.station_owner.split(',')
         )
@@ -1562,7 +1804,9 @@ def setup_overlap_inventories(ofs1, ofs2, args, dir_params, logger):
                 if os.path.exists(cached_file):
                     try:
                         os.remove(cached_file)
-                        logger.info('Deleted cache signature binary: %s', cached_file)
+                        logger.info(
+                            'Deleted cache signature binary: %s', cached_file
+                        )
                     except OSError as err:
                         logger.debug('Could not remove %s: %s', cached_file, err)
 
@@ -1599,10 +1843,56 @@ def main(args):
 
     # Parse configured directories to match pipeline outputs
     dir_params = utils.Utils(args.config).read_config_section('directories', logger)
+    control_dir = os.path.join(
+        args.home_path, dir_params.get('control_files_dir', 'control_files')
+    )
+    overlap_csv = os.path.join(
+        control_dir, f'inventory_all_{ofs1}_{ofs2}_overlap.csv'
+    )
 
-    if not args.skip_1d_runs:
+    all_models = [(ofs1, args.filetype1), (ofs2, args.filetype2)]
+    intersection_computed = False
+
+    if args.skip_1d_runs:
+        if not os.path.isfile(overlap_csv) or os.path.getsize(overlap_csv) == 0:
+            logger.info('=== Computing Shapefile Intersection ===')
+            get_shapefile_intersection(
+                shp1=ofs1,
+                shp2=ofs2,
+                home_path=args.home_path,
+                stationowner=args.station_owner,
+                config_file=args.config,
+                logger=logger,
+            )
+            intersection_computed = True
+
+        runs_to_execute = []
+        for ofs_name, f_type in all_models:
+            missing_reason = _missing_1d_outputs_reason(
+                ofs_name, f_type, overlap_csv, args, dir_params
+            )
+            if missing_reason is None:
+                logger.info(
+                    '--skip_1d_runs: Required 1D outputs already present for '
+                    '%s (%s); skipping 1D pipeline.',
+                    ofs_name.upper(),
+                    f_type,
+                )
+            else:
+                logger.warning(
+                    '--skip_1d_runs requested, but required 1D files are missing '
+                    'for %s (%s) (%s). Running 1D pipeline.',
+                    ofs_name.upper(),
+                    f_type,
+                    missing_reason,
+                )
+                runs_to_execute.append((ofs_name, f_type))
+    else:
+        runs_to_execute = list(all_models)
+
+    if runs_to_execute:
         logger.info('=== Pre-checking Model Files ===')
-        for ofs_name, f_type in [(ofs1, args.filetype1), (ofs2, args.filetype2)]:
+        for ofs_name, f_type in runs_to_execute:
             pre_prop = model_properties.ModelProperties()
             pre_prop.ofs = ofs_name
             pre_prop.path = args.home_path
@@ -1612,26 +1902,33 @@ def main(args):
             pre_prop.ofsfiletype = f_type
             pre_prop.config_file = args.config
 
-            logger.info('Verifying files for %s...', ofs_name.upper())
+            logger.info('Verifying files for %s (%s)...', ofs_name.upper(), f_type)
             check_model_files(pre_prop, logger)
-            logger.info('Model file check was successful for %s.', ofs_name.upper())
+            logger.info(
+                'Model file check was successful for %s (%s).',
+                ofs_name.upper(),
+                f_type,
+            )
 
-    logger.info('=== Computing Shapefile Intersection ===')
-    get_shapefile_intersection(
-        shp1=ofs1,
-        shp2=ofs2,
-        home_path=args.home_path,
-        stationowner=args.station_owner,
-        config_file=args.config,
-        logger=logger,
-    )
+        if not intersection_computed:
+            logger.info('=== Computing Shapefile Intersection ===')
+            get_shapefile_intersection(
+                shp1=ofs1,
+                shp2=ofs2,
+                home_path=args.home_path,
+                stationowner=args.station_owner,
+                config_file=args.config,
+                logger=logger,
+            )
 
-    logger.info('=== Applying Overlap Restrictions ===')
-    overlap_csv = setup_overlap_inventories(ofs1, ofs2, args, dir_params, logger)
+        logger.info('=== Applying Overlap Restrictions ===')
+        target_ofses = list(dict.fromkeys([name for name, _ in runs_to_execute]))
+        overlap_csv = setup_overlap_inventories(
+            ofs1, ofs2, args, dir_params, logger, target_ofses=target_ofses
+        )
 
-    if not args.skip_1d_runs:
         logger.info('=== Running Assessment on Overlapping Stations ===')
-        for ofs_name, f_type in [(ofs1, args.filetype1), (ofs2, args.filetype2)]:
+        for ofs_name, f_type in runs_to_execute:
             run_skill_assessment(ofs_name, f_type, args, logger, create_1dplot)
 
     logger.info('=== Generating Data Comparisons ===')
@@ -1725,7 +2022,9 @@ if __name__ == '__main__':
         '-skip',
         '--skip_1d_runs',
         action='store_true',
-        help='Skip the 1D pipelines if necessary files are already present.',
+        help='Skip the 1D pipeline for each OFS whose required paired (.int) '
+        'and summary stats (.csv) files are already present; runs the 1D '
+        'pipeline if required files are missing.',
     )
 
     main(parser.parse_args())
