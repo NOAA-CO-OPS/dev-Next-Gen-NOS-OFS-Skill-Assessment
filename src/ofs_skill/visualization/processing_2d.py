@@ -212,6 +212,11 @@ def parse_leaflet_json(model, netcdf_file_sat, prop1,
     sss_in_model = None
     ssu_in_model = None
     ssv_in_model = None
+    fvcom_triangles = None
+    native_unstructured = (
+        bool(getattr(prop1, 'native_grid', False))
+        and prop1.model_source == 'fvcom'
+    )
     if prop1.model_source == 'roms':
         logger.info('--- '+'ROMS: Calculating regular grid'+' ---')
         logger.info('Loading mask_rho...')
@@ -250,11 +255,21 @@ def parse_leaflet_json(model, netcdf_file_sat, prop1,
         logger.info('--- '+'ROMS: finished calculating regular grid'+' ---')
 
     elif prop1.model_source == 'fvcom':
-        logger.info('--- '+'FVCOM: Calculating regular grid'+' ---')
+        logger.info('--- '+'FVCOM: Loading unstructured grid'+' ---')
         lons = np.asarray(model.variables['lon'][:])
         lats = np.asarray(model.variables['lat'][:])
         lons_c = np.asarray(model.variables['lonc'][:])
         lats_c = np.asarray(model.variables['latc'][:])
+        if lons.ndim > 1:
+            lons = lons[0]
+            lats = lats[0]
+        if lons_c.ndim > 1:
+            lons_c = lons_c[0]
+            lats_c = lats_c[0]
+        if native_unstructured and getattr(prop1, 'include_triangles', False):
+            fvcom_triangles = _extract_fvcom_triangles(model)
+        # Target regular grid is still computed in case satellite L3C/SPoRT
+        # observations are processed during the same run.
         [lat_grid, lon_grid] = resample_latlon(lats, lons, prop1)
         ocean_dtime = np.array(model['time'], dtype='datetime64[ns]')
         # See the ROMS branch above: these are only needed to write the
@@ -270,7 +285,7 @@ def parse_leaflet_json(model, netcdf_file_sat, prop1,
         else:
             logger.info('Model variables already loaded and written for this '
                         'window; skipping the model data load.')
-        logger.info('--- '+'FVCOM: finished calculating regular grid'+' ---')
+        logger.info('--- '+'FVCOM: finished loading grid'+' ---')
 
     ocean_dtime = [
         dt.astype('datetime64[s]').astype(datetime)
@@ -424,7 +439,13 @@ def parse_leaflet_json(model, netcdf_file_sat, prop1,
         }
 
         try:
-            logger.info('--- Resampling %s grid ---', prop1.model_source.upper())
+            if native_unstructured:
+                logger.info(
+                    '--- Writing native %s unstructured grid (daily avg) ---',
+                    prop1.model_source.upper(),
+                )
+            else:
+                logger.info('--- Resampling %s grid ---', prop1.model_source.upper())
             daily_interp_cache = {}
             # Build task list for all variables
             daily_var_tasks = []
@@ -451,18 +472,26 @@ def parse_leaflet_json(model, netcdf_file_sat, prop1,
             if use_parallel_interp:
                 daily_interp_cache = _process_variables_parallel(
                     daily_var_tasks, lon_grid, lat_grid, logger, prop1,
+                    triangles=fvcom_triangles,
                 )
             else:
                 for var_name, data_1d, lons_src, lats_src, output_file in daily_var_tasks:
                     result = _process_and_write_variable(
                         var_name, data_1d, lons_src, lats_src,
                         lon_grid, lat_grid, output_file, logger, prop1,
+                        triangles=fvcom_triangles,
                     )
                     if var_name in VELOCITY_VARS:
                         daily_interp_cache[var_name] = result
 
             # Compute and write daily current magnitude/direction ASCII grids
-            if 'ssu' in daily_interp_cache and 'ssv' in daily_interp_cache:
+            # (only applicable to 2D regular rasters; skip for 1D native unstructured grids)
+            if (
+                'ssu' in daily_interp_cache
+                and 'ssv' in daily_interp_cache
+                and daily_interp_cache['ssu'].ndim == 2
+                and daily_interp_cache['ssv'].ndim == 2
+            ):
                 magnitude, direction = _compute_current_mag_dir(
                     daily_interp_cache['ssu'], daily_interp_cache['ssv'],
                 )
@@ -544,7 +573,13 @@ def parse_leaflet_json(model, netcdf_file_sat, prop1,
         if i_model == -1:
             logger.warning('Model time not found for %s', dtime)
         else:
-            logger.info('--- Resampling %s grid ---', prop1.model_source.upper())
+            if native_unstructured:
+                logger.info(
+                    '--- Writing native %s unstructured grid ---',
+                    prop1.model_source.upper(),
+                )
+            else:
+                logger.info('--- Resampling %s grid ---', prop1.model_source.upper())
             interpolated_cache = {}
             # Build task list for all variables at this timestamp
             hourly_var_tasks = []
@@ -571,18 +606,26 @@ def parse_leaflet_json(model, netcdf_file_sat, prop1,
             if use_parallel_interp:
                 interpolated_cache = _process_variables_parallel(
                     hourly_var_tasks, lon_grid, lat_grid, logger, prop1,
+                    triangles=fvcom_triangles,
                 )
             else:
                 for var_name, data_1d, lons_src, lats_src, output_file in hourly_var_tasks:
                     result = _process_and_write_variable(
                         var_name, data_1d, lons_src, lats_src,
                         lon_grid, lat_grid, output_file, logger, prop1,
+                        triangles=fvcom_triangles,
                     )
                     if var_name in VELOCITY_VARS:
                         interpolated_cache[var_name] = result
 
             # Compute and write current magnitude/direction ASCII grids
-            if 'ssu' in interpolated_cache and 'ssv' in interpolated_cache:
+            # (only applicable to 2D regular rasters; skip for 1D native unstructured grids)
+            if (
+                'ssu' in interpolated_cache
+                and 'ssv' in interpolated_cache
+                and interpolated_cache['ssu'].ndim == 2
+                and interpolated_cache['ssv'].ndim == 2
+            ):
                 ascii_step_counter += 1
                 magnitude, direction = _compute_current_mag_dir(
                     interpolated_cache['ssu'], interpolated_cache['ssv'],
@@ -827,6 +870,35 @@ def _build_ascii_grid_filename(
     )
 
 
+def _extract_fvcom_triangles(dataset) -> npt.NDArray | None:
+    """
+    Extract 0-based (nele, 3) triangle connectivity from an FVCOM/ADCIRC dataset.
+
+    Handles FVCOM ``nv`` (typically 1-based with shape ``(3, nele)`` or
+    ``(n_files, 3, nele)`` from multi-file xarray datasets) as well as
+    ADCIRC ``element`` (``(nele, 3)``).
+    """
+    variables = getattr(dataset, 'variables', dataset)
+    tri_var_name = None
+    for candidate in ('nv', 'element'):
+        if candidate in variables:
+            tri_var_name = candidate
+            break
+    if tri_var_name is None:
+        return None
+
+    tri = np.asarray(variables[tri_var_name][:], dtype=int)
+    if tri.ndim == 3:
+        tri = tri[0]
+    if tri.ndim != 2:
+        return None
+    if tri.shape[0] == 3 and tri.shape[1] != 3:
+        tri = tri.T
+    if tri.size > 0 and np.min(tri) == 1:
+        tri = tri - 1
+    return tri
+
+
 def _process_and_write_variable(
     var_name: str,
     data_1d: npt.NDArray,
@@ -837,24 +909,41 @@ def _process_and_write_variable(
     output_file: str,
     logger: Logger,
     prop1,
+    triangles: npt.NDArray | None = None,
 ) -> npt.NDArray:
     """
-    Interpolate variable data and write to JSON file.
+    Write variable data to JSON, either on its native unstructured grid or
+    after interpolating onto the regular target grid.
 
     Args:
-        var_name: Variable name (for logging)
-        data_1d: 1D data array to interpolate
-        lons_src: Source longitude coordinates
-        lats_src: Source latitude coordinates
-        lon_grid: Target grid longitudes
-        lat_grid: Target grid latitudes
+        var_name: Variable name (for logging and node vs. cell selection)
+        data_1d: 1D source data array
+        lons_src: Source longitude coordinates (1D)
+        lats_src: Source latitude coordinates (1D)
+        lon_grid: Target grid longitudes (2D meshgrid)
+        lat_grid: Target grid latitudes (2D meshgrid)
         output_file: Output JSON file path
         logger: Logger instance
-        prop1: Properties object
+        prop1: Properties object (checks ``native_grid`` and ``model_source``)
+        triangles: Optional 0-based ``(nele, 3)`` connectivity array attached
+            to node-centered unstructured outputs.
 
     Returns:
-        Interpolated 2D grid array
+        1D native data array when ``prop1.native_grid`` is active for FVCOM,
+        otherwise the interpolated 2D grid array.
     """
+    if getattr(prop1, 'native_grid', False) and prop1.model_source == 'fvcom':
+        out_data = np.round(np.asarray(data_1d, dtype=float), decimals=2)
+        tri = triangles if var_name not in VELOCITY_VARS else None
+        logger.info(
+            '--- Writing native unstructured JSON file to: %s ---',
+            output_file,
+        )
+        write_2d_arrays_to_json(
+            lats_src, lons_src, out_data, output_file, triangles=tri,
+        )
+        return np.asarray(data_1d, dtype=float)
+
     interpolated = interp_grid(
         lons_src, lats_src, data_1d, lon_grid, lat_grid, logger, prop1,
     )
@@ -892,6 +981,7 @@ def _process_variables_parallel(
     lat_grid: npt.NDArray,
     logger: Logger,
     prop1,
+    triangles: npt.NDArray | None = None,
 ) -> dict[str, npt.NDArray]:
     """
     Process multiple model variables in parallel using ThreadPoolExecutor.
@@ -926,6 +1016,7 @@ def _process_variables_parallel(
                 _process_and_write_variable,
                 var_name, data_1d, lons_src, lats_src,
                 lon_grid, lat_grid, output_file, logger, prop1,
+                triangles,
             )
             futures[future] = var_name
 
@@ -1163,22 +1254,22 @@ def write_2d_arrays_to_json(
     x: npt.NDArray,
     y: npt.NDArray,
     z: npt.NDArray,
-    filename: str
+    filename: str,
+    triangles: npt.NDArray | None = None,
 ) -> None:
     """
-    Write 2D lat/lon/data arrays to JSON file for Leaflet visualization.
-
-    Creates a JSON file with structure suitable for Leaflet contour plots.
-    Handles NaN/None values, sets perimeter to null, and includes min/max
-    metadata.
+    Write 1D (native unstructured) or 2D (regular grid) lat/lon/data arrays
+    to a JSON file for web visualization.
 
     Args:
-        x: 2D array of latitudes
-        y: 2D array of longitudes
-        z: 2D array of data values (SST, SSH, etc.)
+        x: 1D or 2D array of latitudes
+        y: 1D or 2D array of longitudes
+        z: 1D or 2D array of data values (SST, SSH, etc.)
         filename: Output JSON file path
+        triangles: Optional 0-based ``(nele, 3)`` triangle connectivity array
+            for 1D native unstructured meshes (serialized under ``"nv"``).
 
-    JSON Structure:
+    JSON Structure (2D regular grid):
         {
           "lats": [[...], [...], ...],
           "lons": [[...], [...], ...],
@@ -1187,13 +1278,87 @@ def write_2d_arrays_to_json(
           "val_max": <float>
         }
 
+    JSON Structure (1D native unstructured grid):
+        {
+          "lats": [...],
+          "lons": [...],
+          "sst": [...],
+          "val_min": <float>,
+          "val_max": <float>,
+          "nv": [[n0, n1, n2], ...]  # optional, present when triangles given
+        }
+
     Notes:
-        - Converts NaN to JSON null
-        - Sets all perimeter values to null (for clean edges)
-        - Filters extreme values (< -101 or > 101) to null
+        - Converts NaN/Inf and extreme values (< -101 or > 101) to JSON null
+        - Sets perimeter values to null only for 2D structured grids
         - Computes val_min/val_max excluding null values
-        - Uses manual JSON formatting for better readability
     """
+    z_arr = np.asarray(z, dtype=float)
+
+    # --- Native 1D unstructured grid branch ---
+    if z_arr.ndim == 1:
+        x_arr = np.asarray(x, dtype=float)
+        y_arr = np.asarray(y, dtype=float)
+        if not (x_arr.shape == y_arr.shape == z_arr.shape):
+            raise ValueError(
+                '1D array shapes must match: '
+                f'lats={x_arr.shape}, lons={y_arr.shape}, z={z_arr.shape}',
+            )
+
+        valid_mask = np.isfinite(z_arr) & (z_arr >= -101) & (z_arr <= 101)
+        if np.any(valid_mask):
+            val_min = float(np.min(z_arr[valid_mask]))
+            val_max = float(np.max(z_arr[valid_mask]))
+        else:
+            val_min = None
+            val_max = None
+
+        x_clean = (
+            x_arr.tolist()
+            if np.all(np.isfinite(x_arr))
+            else [
+                val if is_fin else None
+                for val, is_fin in zip(x_arr.tolist(), np.isfinite(x_arr).tolist())
+            ]
+        )
+        y_clean = (
+            y_arr.tolist()
+            if np.all(np.isfinite(y_arr))
+            else [
+                val if is_fin else None
+                for val, is_fin in zip(y_arr.tolist(), np.isfinite(y_arr).tolist())
+            ]
+        )
+        z_clean = [
+            val if is_valid else None
+            for val, is_valid in zip(z_arr.tolist(), valid_mask.tolist())
+        ]
+
+        json_data: dict[str, object] = {
+            'lats': x_clean,
+            'lons': y_clean,
+            'sst': z_clean,
+            'val_min': val_min,
+            'val_max': val_max,
+        }
+        if triangles is not None:
+            json_data['nv'] = np.asarray(triangles, dtype=int).tolist()
+
+        out_dir = os.path.dirname(filename)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        with open(filename, 'w', encoding='utf-8') as json_file:
+            json_file.write('{\n')
+            keys = list(json_data.keys())
+            for idx, key in enumerate(keys):
+                comma = ',' if idx < len(keys) - 1 else ''
+                val_str = json.dumps(json_data[key], allow_nan=False)
+                json_file.write(f'  "{key}": {val_str}{comma}\n')
+            json_file.write('}\n')
+        return
+
+    # --- Existing 2D structured grid branch ---
     # Convert numpy arrays to lists if they are not lists already
     x_list = x.tolist() if isinstance(x, np.ndarray) else x
     y_list = y.tolist() if isinstance(y, np.ndarray) else y
@@ -1559,3 +1724,149 @@ def generate_domain_mask_bool(
 
     logger.debug(f'Mask generation complete in {time.time() - t0:.2f}s')
     return mask_reshaped
+
+
+# Canonical OFS variable -> NetCDF variable candidates for standalone export
+_NATIVE_NC_VAR_CANDIDATES: dict[str, tuple[str, ...]] = {
+    'sst': ('temp', 'sst', 'temperature'),
+    'ssh': ('zeta', 'ssh'),
+    'sss': ('salinity', 'salt', 'sss'),
+    'ssu': ('u', 'u_east', 'ssu'),
+    'ssv': ('v', 'v_north', 'ssv'),
+}
+
+
+def write_native_unstructured_nc_to_json(
+    netcdf_file: str | os.PathLike,
+    output_dir: str | os.PathLike,
+    variables: tuple[str, ...] = MODEL_VAR_NAMES,
+    time_index: int | None = 0,
+    surface_index: int = 0,
+    prefix: str | None = None,
+    include_triangles: bool = False,
+    decimals: int = 2,
+) -> list[str]:
+    """
+    Standalone helper to export native unstructured model NetCDF variables
+    (e.g. FVCOM or ADCIRC) directly to JSON without regular-grid interpolation.
+
+    Node-centered scalars (``sst``/``temp``, ``ssh``/``zeta``,
+    ``sss``/``salinity``) use node coordinates (``lat``/``lon`` or ``y``/``x``),
+    while element-centered velocities (``ssu``/``u``, ``ssv``/``v``) use
+    cell-center coordinates (``latc``/``lonc``) when present.
+
+    Args:
+        netcdf_file: Path to unstructured model NetCDF output file.
+        output_dir: Directory where JSON files will be written.
+        variables: Canonical OFS names (``'sst'``, ``'ssh'``, ``'sss'``,
+            ``'ssu'``, ``'ssv'``) or raw NetCDF variable names to export.
+        time_index: Timestep index to export (default ``0``). Pass ``None`` to
+            export every timestep in ``netcdf_file``.
+        surface_index: Vertical sigma/layer index for 3D ``(time, siglay, node)``
+            variables (default ``0`` for FVCOM surface).
+        prefix: Filename prefix (defaults to NetCDF filename stem).
+        include_triangles: If ``True``, include 0-based ``(nele, 3)`` triangle
+            connectivity (``"nv"``) on node-centered JSON outputs.
+        decimals: Rounding precision for data values (default ``2``).
+
+    Returns:
+        List of written JSON file paths.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    stem = prefix or os.path.splitext(os.path.basename(os.fspath(netcdf_file)))[0]
+    written_files: list[str] = []
+
+    with Dataset(os.fspath(netcdf_file), 'r') as nc:
+        # Resolve node coordinates (FVCOM: lat/lon, ADCIRC: y/x)
+        if 'lat' in nc.variables and 'lon' in nc.variables:
+            lats_node = np.asarray(nc.variables['lat'][:], dtype=float)
+            lons_node = normalize_longitudes(
+                np.asarray(nc.variables['lon'][:], dtype=float),
+            )
+        elif 'y' in nc.variables and 'x' in nc.variables:
+            lats_node = np.asarray(nc.variables['y'][:], dtype=float)
+            lons_node = normalize_longitudes(
+                np.asarray(nc.variables['x'][:], dtype=float),
+            )
+        else:
+            raise KeyError(
+                f'Could not find node coordinate variables (lat/lon or y/x) '
+                f'in {netcdf_file}',
+            )
+
+        # Resolve optional cell-center coordinates (FVCOM: latc/lonc)
+        lats_cell = None
+        lons_cell = None
+        if 'latc' in nc.variables and 'lonc' in nc.variables:
+            lats_cell = np.asarray(nc.variables['latc'][:], dtype=float)
+            lons_cell = normalize_longitudes(
+                np.asarray(nc.variables['lonc'][:], dtype=float),
+            )
+
+        triangles = _extract_fvcom_triangles(nc) if include_triangles else None
+        n_nodes = lats_node.shape[0]
+        n_cells = lats_cell.shape[0] if lats_cell is not None else -1
+
+        for var_req in variables:
+            candidates = _NATIVE_NC_VAR_CANDIDATES.get(var_req, (var_req,))
+            nc_var_name = next(
+                (cand for cand in candidates if cand in nc.variables),
+                None,
+            )
+            if nc_var_name is None:
+                continue
+
+            var_obj = nc.variables[nc_var_name]
+            n_times = var_obj.shape[0] if 'time' in var_obj.dimensions else 1
+            t_indices = (
+                list(range(n_times)) if time_index is None else [time_index]
+            )
+
+            for t_idx in t_indices:
+                if 'time' in var_obj.dimensions:
+                    if var_obj.ndim == 3:
+                        raw_slice = var_obj[t_idx, surface_index, :]
+                    elif var_obj.ndim == 2:
+                        raw_slice = var_obj[t_idx, :]
+                    else:
+                        raise ValueError(
+                            f'Unsupported shape {var_obj.shape} for variable '
+                            f'{nc_var_name}',
+                        )
+                else:
+                    raw_slice = (
+                        var_obj[surface_index, :]
+                        if var_obj.ndim == 2
+                        else var_obj[:]
+                    )
+
+                if np.ma.isMaskedArray(raw_slice):
+                    data_1d = np.asarray(raw_slice.filled(np.nan), dtype=float)
+                else:
+                    data_1d = np.asarray(raw_slice, dtype=float)
+                data_1d = np.round(data_1d, decimals=decimals)
+
+                if data_1d.shape[0] == n_nodes:
+                    lats_use, lons_use = lats_node, lons_node
+                    tri_use = triangles
+                elif lats_cell is not None and data_1d.shape[0] == n_cells:
+                    lats_use, lons_use = lats_cell, lons_cell
+                    tri_use = None
+                else:
+                    raise ValueError(
+                        f'Variable {nc_var_name} length ({data_1d.shape[0]}) '
+                        f'matches neither node count ({n_nodes}) nor element '
+                        f'count ({n_cells})',
+                    )
+
+                time_tag = f'_t{t_idx:03d}' if time_index is None else ''
+                out_path = os.path.join(
+                    os.fspath(output_dir),
+                    f'{stem}{time_tag}_{var_req}_native.json',
+                )
+                write_2d_arrays_to_json(
+                    lats_use, lons_use, data_1d, out_path, triangles=tri_use,
+                )
+                written_files.append(out_path)
+
+    return written_files

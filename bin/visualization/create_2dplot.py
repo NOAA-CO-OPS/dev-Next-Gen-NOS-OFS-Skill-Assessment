@@ -426,10 +426,19 @@ def _run_pipeline(run_args):
 
     prop1, logger = validate_and_initialize_parameters(prop1)
 
-    # Resolve optional [settings] toggles once, honoring the run's config file.
+    # Resolve optional [settings] toggles once, honoring the run's config file
+    # and optional CLI flags.
     conf_settings = utils.Utils(prop1.config_file).read_config_section('settings', logger)
     prop1.make_plotly_2d_maps = _coerce_bool(conf_settings.get('make_plotly_2d_maps'))
     prop1.static_plots = _coerce_bool(conf_settings.get('static_plots'))
+    prop1.native_grid = (
+        _coerce_bool(conf_settings.get('native_grid'))
+        or _coerce_bool(getattr(run_args, 'native_grid', None))
+    )
+    prop1.include_triangles = (
+        _coerce_bool(conf_settings.get('include_triangles'))
+        or _coerce_bool(getattr(run_args, 'include_triangles', None))
+    )
 
     for i in prop1.whichcasts:
         try:
@@ -461,25 +470,31 @@ def _run_pipeline(run_args):
             if not prop1.l3c and not prop1.sport:
                 logger.info('Processing model data only (no satellite data).')
                 processing_2d.parse_leaflet_json(model, None, prop1)
-            try:
-                plotting_2d.plot_2d(prop1, logger)
-            except Exception as e:
-                logger.error('Problem calling plotting_2d.plot_2d - ABORT')
-                logger.error('Exception: %s', e)
+            if prop1.native_grid and prop1.model_source == 'fvcom':
+                logger.info(
+                    'Native unstructured grid output enabled; skipping '
+                    'regular-grid 2D skill stats and static raster maps.',
+                )
+            else:
+                try:
+                    plotting_2d.plot_2d(prop1, logger)
+                except Exception as e:
+                    logger.error('Problem calling plotting_2d.plot_2d - ABORT')
+                    logger.error('Exception: %s', e)
 
-            if prop1.static_plots:
-                logger.info('Generating static 2D offline maps...')
-                # Honor the configured data_dir/visual_dir rather than a
-                # hardcoded 'data'. visuals_2d_station_path is already
-                # resolved from dir_params in validate_and_initialize_parameters.
-                visual_2d_dir = os.path.join(
-                    prop1.visuals_2d_station_path, '2d',
-                )
-                plotting_2d.generate_offline_maps(
-                    prop1.data_model_2d_json_path,
-                    visual_2d_dir,
-                    prop1, logger,
-                )
+                if prop1.static_plots:
+                    logger.info('Generating static 2D offline maps...')
+                    # Honor the configured data_dir/visual_dir rather than a
+                    # hardcoded 'data'. visuals_2d_station_path is already
+                    # resolved from dir_params in validate_and_initialize_parameters.
+                    visual_2d_dir = os.path.join(
+                        prop1.visuals_2d_station_path, '2d',
+                    )
+                    plotting_2d.generate_offline_maps(
+                        prop1.data_model_2d_json_path,
+                        visual_2d_dir,
+                        prop1, logger,
+                    )
 
             logger.info('Finished 2D processing for %s', prop1.whichcast)
 
@@ -521,6 +536,20 @@ def main(argv=None):
         help="whichcast: 'Nowcast', 'Forecast_A', 'Forecast_B'", )
     parser.add_argument('-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')
+    parser.add_argument(
+        '-ng', '--native-grid',
+        action='store_true',
+        default=False,
+        help='Write native unstructured model grid directly to JSON without '
+             'interpolating onto a regular grid (FVCOM)',
+    )
+    parser.add_argument(
+        '--include-triangles',
+        action='store_true',
+        default=False,
+        help='Include 0-based triangle connectivity (nv) in native '
+             'unstructured node JSON files',
+    )
 
     args = parser.parse_args(argv)
 
