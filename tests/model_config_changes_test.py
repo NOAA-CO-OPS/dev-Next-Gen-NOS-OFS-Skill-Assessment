@@ -797,9 +797,8 @@ def test_validate_malformed_catalog_with_ignore_warns(tmp_path, caplog):
 
 
 HINDCAST_MESSAGE = (
-    'The model configuration change check does not support hindcast runs '
-    '(hindcast is used only for LOOFS2). To run anyway, use '
-    '--Ignore_Model_Config_Change_Dates.')
+    'The model configuration change check is not yet adapted to handle '
+    'hindcast runs. Try again using --Ignore_Model_Config_Change_Dates.')
 
 
 @pytest.mark.parametrize('whichcasts', [['hindcast'], ['nowcast', 'hindcast']])

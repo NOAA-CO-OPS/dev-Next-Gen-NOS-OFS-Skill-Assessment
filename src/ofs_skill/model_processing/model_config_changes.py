@@ -31,7 +31,7 @@ forecast_b
     ``nowcast_period_hours`` and, with forecast-horizon skill
     (``prop.horizonskill``), the forecast length from ``get_fcst_hours``.
 hindcast
-    Not supported (used only for LOOFS2): the check stops the run, or,
+    Not supported (any OFS): the check stops the run, or,
     with ``ignore_dates``, warns and checks the other whichcasts only.
 
 The matches of all whichcasts are combined. An old-configuration
@@ -418,9 +418,8 @@ def _horizon_skill(prop: Any) -> bool:
 _HINDCAST = 'hindcast'
 
 _HINDCAST_UNSUPPORTED = (
-    'The model configuration change check does not support hindcast runs '
-    '(hindcast is used only for LOOFS2). To run anyway, use '
-    f'{_IGNORE_FLAG}.')
+    'The model configuration change check is not yet adapted to handle '
+    f'hindcast runs. Try again using {_IGNORE_FLAG}.')
 
 
 def _checked_whichcasts(prop: Any) -> list[str]:
