@@ -12,6 +12,8 @@ from logging import Logger
 import numpy as np
 import pandas as pd
 
+from ofs_skill.utils.pairing import PAIRING_LOOKBACK_HOURS
+
 
 class PairingStatus(str, Enum):
     """Sentinel outcomes returned by the pairing functions.
@@ -37,7 +39,7 @@ def paired_scalar(
     start_date_full: str,
     end_date_full: str,
     logger: Logger,
-    lookback_hours: int = 6,
+    lookback_hours: int = PAIRING_LOOKBACK_HOURS,
 ) -> PairedResult | None:
     """
     Create paired time series for scalar variables.
@@ -62,7 +64,7 @@ def paired_scalar(
         Logger instance for logging messages
     lookback_hours : int, optional
         Number of hours before start_date to include in paired data.
-        Default is 6 hours. The lookback ensures overlap between
+        Default is ``PAIRING_LOOKBACK_HOURS`` (6). The lookback ensures overlap between
         consecutive casts (e.g., nowcast + forecast_a). Set to 0
         to disable the lookback.
 
@@ -295,7 +297,7 @@ def paired_vector(
     start_date_full: str,
     end_date_full: str,
     logger: Logger,
-    lookback_hours: int = 6,
+    lookback_hours: int = PAIRING_LOOKBACK_HOURS,
 ) -> tuple[list[list], pd.DataFrame] | None:
     """
     Create paired time series for vector variables.
@@ -320,7 +322,7 @@ def paired_vector(
         Logger instance for logging messages
     lookback_hours : int, optional
         Number of hours before start_date to include in paired data.
-        Default is 6 hours. The lookback ensures overlap between
+        Default is ``PAIRING_LOOKBACK_HOURS`` (6). The lookback ensures overlap between
         consecutive casts (e.g., nowcast + forecast_a). Set to 0
         to disable the lookback.
 

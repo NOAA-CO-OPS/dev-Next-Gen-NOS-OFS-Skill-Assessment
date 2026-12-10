@@ -88,6 +88,7 @@ from ofs_skill.model_processing import (
     model_properties,
     parse_ofs_ctlfile,
     read_vdatum_from_bucket,
+    validate_assessment_window,
     validate_secofs_local_vdatum,
 )
 from ofs_skill.obs_retrieval import parse_arguments_to_list, utils
@@ -1261,6 +1262,16 @@ def create_1dplot(prop, logger):
     if 'list' in prop.stationowner:
         prop.stationowner = 'co-ops,ndbc,usgs,chs,list'
 
+    # Model configuration change preflight. It needs the final dates,
+    # whichcasts and horizonskill, so it runs after the forecast_a
+    # reshuffle, the horizonskill resets and the hindcast block above, and
+    # before any model or observation retrieval. get_node_ofs skips its own
+    # copy of the check when model_config_change_check_done is set.
+    validate_assessment_window(
+        prop, logger,
+        ignore_dates=getattr(prop, 'ignore_model_config_change_dates', False))
+    prop.model_config_change_check_done = True
+
     logger.info('Parameter validation complete!')
     logger.info('Making directory tree...')
 
@@ -1437,6 +1448,8 @@ def _run_pipeline(run_args):
     prop1.continue_run = getattr(run_args, 'Continue_Run', False)
     prop1.continue_overlap_hours = getattr(
         run_args, 'Continue_Overlap', DEFAULT_CONTINUE_OVERLAP_HOURS)
+    prop1.ignore_model_config_change_dates = getattr(
+        run_args, 'Ignore_Model_Config_Change_Dates', False)
 
     # This can only be changed if directly running get_node_ofs.py!
     prop1.user_input_location = False
@@ -1591,6 +1604,14 @@ def main(argv=None):
         'before the seam, so late provider QC revisions replace what is on '
         f'disk (default: {DEFAULT_CONTINUE_OVERLAP_HOURS:g}). Used with '
         '--Continue_Run only.')
+    parser.add_argument(
+        '-icc',
+        '--Ignore_Model_Config_Change_Dates',
+        action='store_true',
+        help='Do not stop the run when the assessment window spans a model '
+        'configuration change listed in conf/model_config_changes.csv; the '
+        'changes are still logged as warnings. Required for hindcast runs '
+        '(e.g. all LOOFS2 runs), which the check does not yet support.')
     parser.add_argument(
         '-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')
