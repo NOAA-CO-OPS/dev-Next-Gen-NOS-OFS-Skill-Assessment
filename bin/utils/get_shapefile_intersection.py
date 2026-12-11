@@ -1,10 +1,10 @@
 """
-Compute the spatial intersection of two OFS shapefiles and build an
-observation-station inventory restricted to the overlap region.
+Compute the spatial intersection of two to four OFS shapefiles and build an
+observation-station inventory restricted to the common overlap region.
 
 Outputs, written under the working directory given by -p:
-    {ofs_extents_dir}/{ofs1}_{ofs2}_overlap.shp
-    {control_files_dir}/inventory_all_{ofs1}_{ofs2}_overlap.csv
+    {ofs_extents_dir}/{ofs1}_{ofs2}[_{ofs3}[_{ofs4}]]_overlap.shp
+    {control_files_dir}/inventory_all_{ofs1}_{ofs2}[_{ofs3}[_{ofs4}]]_overlap.csv
 
 @author: PL
 """
@@ -27,6 +27,8 @@ from ofs_skill.obs_retrieval.utils import (
     resolve_asset_path,
 )
 
+_ORDINALS = ('first', 'second', 'third', 'fourth')
+
 
 def _resolve_ofs_shapefile(ofs_name, shape_path):
     """Resolve {ofs_name}.shp inside shape_path and reject any value that
@@ -42,9 +44,50 @@ def _resolve_ofs_shapefile(ofs_name, shape_path):
     return candidate
 
 
-def get_shapefile_intersection(shp1, shp2, home_path, stationowner, logger=None, config_file=None):
-    """Find overlap between two OFS shapefiles, write it as a new shapefile,
-    then retrieve an observation-station inventory inside the overlap."""
+def _normalize_shp_inputs(shp1, shp2, shp3, shp4, shps):
+    """Normalize 2 to 4 OFS shapefile names while preserving 2-model naming."""
+    if shps is not None:
+        raw = [str(s).strip() for s in shps if s is not None and str(s).strip()]
+    else:
+        raw = [
+            str(s).strip()
+            for s in (shp1, shp2, shp3, shp4)
+            if s is not None and str(s).strip()
+        ]
+
+    if len(raw) < 2 or len(raw) > 4:
+        raise ValueError(
+            f'Expected between 2 and 4 OFS shapefile names, got {len(raw)}.'
+        )
+
+    if len(raw) == 2:
+        return raw
+
+    unique = list(dict.fromkeys(raw))
+    if len(unique) == 1:
+        return [unique[0], unique[0]]
+    return unique
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
+def get_shapefile_intersection(
+    shp1=None,
+    shp2=None,
+    home_path=None,
+    stationowner='co-ops,ndbc,usgs,chs',
+    logger=None,
+    config_file=None,
+    *,
+    shp3=None,
+    shp4=None,
+    shps=None,
+):
+    """Find the common overlap across 2 to 4 OFS shapefiles, write it as a new
+    shapefile, then retrieve an observation-station inventory inside the overlap."""
+    if home_path is None:
+        raise TypeError(
+            "get_shapefile_intersection() missing required argument: 'home_path'"
+        )
 
     # --- Logger Setup ---
     if logger is None:
@@ -52,56 +95,85 @@ def get_shapefile_intersection(shp1, shp2, home_path, stationowner, logger=None,
 
     logger.info('--- Starting Overlap Process ---')
 
+    try:
+        shp_names = _normalize_shp_inputs(shp1, shp2, shp3, shp4, shps)
+    except ValueError as exc:
+        logger.error('Invalid OFS argument list: %s', exc)
+        sys.exit(1)
+
     dir_params = Utils(config_file).read_config_section('directories', logger)
 
     # --- Shapefile Setup & Loading ---
-    # The two inputs are shipped assets, so they resolve from the working
+    # The input shapefiles are shipped assets, so they resolve from the working
     # directory first and the installation second. Everything this script
     # writes goes to the working directory only.
     shape_path = resolve_asset_path(home_path, dir_params['ofs_extents_dir'])
     output_shape_path = os.path.join(
-        home_path, dir_params['ofs_extents_dir'])
+        home_path, dir_params['ofs_extents_dir']
+    )
     control_files_path = os.path.join(
-        home_path, dir_params['control_files_dir'])
+        home_path, dir_params['control_files_dir']
+    )
 
+    shp_paths = []
     try:
-        shp1_path = _resolve_ofs_shapefile(shp1, shape_path)
-        shp2_path = _resolve_ofs_shapefile(shp2, shape_path)
+        for name in shp_names:
+            shp_paths.append(_resolve_ofs_shapefile(name, shape_path))
     except ValueError as exc:
         logger.error('Invalid OFS argument: %s', exc)
         sys.exit(1)
 
-    logger.info('Loading first shapefile: %s...', shp1)
-    try:
-        gdf1 = gpd.read_file(shp1_path)
-    except (OSError, ValueError) as exc:
-        logger.error('Error loading %s: %s', shp1_path, exc)
-        sys.exit(1)
-
-    logger.info('Loading second shapefile: %s...', shp2)
-    try:
-        gdf2 = gpd.read_file(shp2_path)
-    except (OSError, ValueError) as exc:
-        logger.error('Error loading %s: %s', shp2_path, exc)
-        sys.exit(1)
+    gdfs = []
+    for idx, (name, shp_file) in enumerate(zip(shp_names, shp_paths)):
+        ordinal = _ORDINALS[idx] if idx < len(_ORDINALS) else f'#{idx + 1}'
+        logger.info('Loading %s shapefile: %s...', ordinal, name)
+        try:
+            gdfs.append(gpd.read_file(shp_file))
+        except (OSError, ValueError) as exc:
+            logger.error('Error loading %s: %s', shp_file, exc)
+            sys.exit(1)
 
     # --- Spatial Intersection ---
-    if gdf1.crs != gdf2.crs:
-        logger.warning(
-            'CRS mismatch detected. Reprojecting the second shapefile to '
-            'match the first...'
-        )
-        gdf2 = gdf2.to_crs(gdf1.crs)
+    intersection_gdf = gdfs[0]
+    for step_idx, (name, gdf_next) in enumerate(
+        zip(shp_names[1:], gdfs[1:]), start=1
+    ):
+        if intersection_gdf.crs != gdf_next.crs:
+            if intersection_gdf.crs is not None and gdf_next.crs is not None:
+                logger.warning(
+                    'CRS mismatch detected for %s. Reprojecting to match %s...',
+                    name,
+                    shp_names[0],
+                )
+                gdf_next = gdf_next.to_crs(intersection_gdf.crs)
+            elif intersection_gdf.crs is None and gdf_next.crs is not None:
+                logger.warning(
+                    'Base shapefile (%s) has no CRS; adopting CRS from %s.',
+                    shp_names[0],
+                    name,
+                )
+                intersection_gdf = intersection_gdf.set_crs(gdf_next.crs)
 
-    logger.info('Calculating intersection...')
-    intersection_gdf = gpd.overlay(gdf1, gdf2, how='intersection')
+        if step_idx == 1:
+            logger.info('Calculating intersection...')
+            intersection_gdf = gpd.overlay(
+                intersection_gdf, gdf_next, how='intersection'
+            )
+        else:
+            logger.info('Intersecting result with %s...', name)
+            intersection_gdf = gpd.overlay(
+                intersection_gdf[['geometry']],
+                gdf_next[['geometry']],
+                how='intersection',
+            )
 
-    if intersection_gdf.empty:
-        logger.error(
-            'No overlapping areas were found between the two OFS domains. '
-            'No output created. Exiting!'
-        )
-        sys.exit(1)
+        if intersection_gdf.empty:
+            logger.error(
+                'No common overlapping area was found across OFS domains '
+                '(%s). No output created. Exiting!',
+                ', '.join(shp_names[: step_idx + 1]),
+            )
+            sys.exit(1)
 
     # Downstream ofs_geometry keeps only the largest polygon — warn when the
     # intersection produces multiple features or a mixed geometry type so
@@ -121,18 +193,24 @@ def get_shapefile_intersection(shp1, shp2, home_path, stationowner, logger=None,
     # Pin the output to EPSG:4326. ofs_geometry reads point coordinates
     # without consulting the .prj file, so we cannot rely on it to handle
     # non-WGS84 inputs correctly.
-    if intersection_gdf.crs is None or intersection_gdf.crs.to_epsg() != 4326:
+    if intersection_gdf.crs is None:
+        try:
+            intersection_gdf = intersection_gdf.to_crs(4326)
+        except ValueError:
+            intersection_gdf = intersection_gdf.set_crs(4326)
+    elif intersection_gdf.crs.to_epsg() != 4326:
         intersection_gdf = intersection_gdf.to_crs(4326)
 
     # --- Save New Shapefile ---
     logger.info('Saving overlapping areas to %s...', output_shape_path)
-    new_ofs = f'{shp1}_{shp2}_overlap'
+    new_ofs = f"{'_'.join(shp_names)}_overlap"
 
     if not os.path.isdir(output_shape_path) and output_shape_path != shape_path:
         logger.warning(
             'Creating %s. A working-directory ofs_extents/ takes precedence '
             'over the installation copy, so copy any other shapefiles you '
-            'need into it.', output_shape_path,
+            'need into it.',
+            output_shape_path,
         )
 
     try:
@@ -143,8 +221,8 @@ def get_shapefile_intersection(shp1, shp2, home_path, stationowner, logger=None,
         # polygon is the only attribute any downstream consumer needs.
         intersection_gdf = intersection_gdf[['geometry']]
         os.makedirs(output_shape_path, exist_ok=True)
-        shp3_path = os.path.join(output_shape_path, f'{new_ofs}.shp')
-        intersection_gdf.to_file(shp3_path)
+        out_shp_path = os.path.join(output_shape_path, f'{new_ofs}.shp')
+        intersection_gdf.to_file(out_shp_path)
         logger.info('Successfully saved %s.shp!', new_ofs)
     except (OSError, ValueError) as exc:
         logger.error('Error saving to %s: %s', output_shape_path, exc)
@@ -161,7 +239,12 @@ def get_shapefile_intersection(shp1, shp2, home_path, stationowner, logger=None,
         geo = ofs_geometry(new_ofs, home_path, logger, config_file)
 
         dataset_final = retrieving_inventories(
-            geo, start_date, end_date, new_ofs, stationowner, logger,
+            geo,
+            start_date,
+            end_date,
+            new_ofs,
+            stationowner,
+            logger,
             config_file=config_file,
         )
 
@@ -196,33 +279,49 @@ def get_shapefile_intersection(shp1, shp2, home_path, stationowner, logger=None,
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
         description=(
-            'Find the overlapping area between two OFS shapefiles, save '
-            'the intersection as a new shapefile, and build an '
+            'Find the overlapping area across two to four OFS shapefiles, '
+            'save the intersection as a new shapefile, and build an '
             'observation-station inventory inside the overlap.'
         ),
     )
 
     parser.add_argument(
-        '-o1', '--ofs1',
+        '-o1',
+        '--ofs1',
         required=True,
         help='First OFS to overlap',
     )
     parser.add_argument(
-        '-o2', '--ofs2',
+        '-o2',
+        '--ofs2',
         required=True,
         help='Second OFS to overlap',
     )
     parser.add_argument(
-        '-p', '--home_path',
+        '-o3',
+        '--ofs3',
+        required=False,
+        help='Optional third OFS to overlap',
+    )
+    parser.add_argument(
+        '-o4',
+        '--ofs4',
+        required=False,
+        help='Optional fourth OFS to overlap',
+    )
+    parser.add_argument(
+        '-p',
+        '--home_path',
         required=True,
         help=(
             'Working directory. The overlap shapefile and the inventory CSV '
-            'are written here; the two input shapefiles are read from here '
+            'are written here; the input shapefiles are read from here '
             'when present and from the installation otherwise.'
         ),
     )
     parser.add_argument(
-        '-so', '--station_owner',
+        '-so',
+        '--station_owner',
         required=False,
         default='co-ops,ndbc,usgs,chs',
         help=(
@@ -232,7 +331,8 @@ if __name__ == '__main__':
         ),
     )
     parser.add_argument(
-        '-c', '--config',
+        '-c',
+        '--config',
         required=False,
         help='Path to configuration file',
     )
@@ -246,4 +346,6 @@ if __name__ == '__main__':
         stationowner=args.station_owner,
         logger=None,
         config_file=args.config,
+        shp3=args.ofs3.lower() if args.ofs3 else None,
+        shp4=args.ofs4.lower() if args.ofs4 else None,
     )
