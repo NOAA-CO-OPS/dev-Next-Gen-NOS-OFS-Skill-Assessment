@@ -36,7 +36,6 @@ from ofs_skill.obs_retrieval.get_station_observations import get_station_observa
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 from ofs_skill.obs_retrieval.utils import get_parallel_config
 from ofs_skill.skill_assessment import format_paired_one_d, metrics_paired_one_d
-from ofs_skill.skill_assessment.make_skill_maps import make_skill_maps
 from ofs_skill.tidal_analysis.extremes import extract_water_level_extrema
 from ofs_skill.utils import cache_manifest
 from ofs_skill.utils.file_headers import series_rows_to_skip, strip_model_ctl_header
@@ -1963,10 +1962,6 @@ def get_skill(prop, logger):
                     and len(skill_result.get('skill')) != 0
                 ):
 
-                    # Make overview maps and save them
-                    make_skill_maps(skill_result,
-                                    prop, variable, name_var,
-                                    logger)
                     tabledatum = prop.datum if name_var == 'wl' else None
 
                     # Materialize columns once; zip(*rows) is O(n*m) per call.

@@ -95,6 +95,7 @@ from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_ex
 from ofs_skill.obs_retrieval.utils import get_parallel_config
 from ofs_skill.obs_retrieval.vdatum_resilient import validate_proj_vdatum_grids
 from ofs_skill.skill_assessment.get_skill import get_skill
+from ofs_skill.skill_assessment.make_skill_maps import make_master_skill_map
 from ofs_skill.utils import cache_manifest
 from ofs_skill.utils.series_continuation import DEFAULT_CONTINUE_OVERLAP_HOURS
 from ofs_skill.utils.timeseries_coverage import (
@@ -715,6 +716,17 @@ def _emit_summary_barplots(prop, var_info, logger):
     finally:
         if saved_whichcast is not None:
             prop.whichcast = saved_whichcast
+
+
+def _emit_master_skill_map(prop, logger):
+    """Generate the unified master interactive skill map across all run
+    variables and casts after per-station 1D plots and skill tables have
+    been written. Failures are logged without aborting the run.
+    """
+    try:
+        make_master_skill_map(prop, logger)
+    except Exception:
+        logger.exception('Master skill map failed for %s', prop.ofs)
 
 
 def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
@@ -1402,6 +1414,8 @@ def create_1dplot(prop, logger):
         filetype=getattr(prop, 'ofsfiletype', None),
         logger=logger,
     )
+
+    _emit_master_skill_map(prop, logger)
 
     # One-line summary if any cached artifacts were regenerated because the
     # run parameters differed from the files on disk (stale-cache guard).
