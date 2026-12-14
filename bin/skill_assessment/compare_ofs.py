@@ -29,6 +29,7 @@ import json
 import logging.config
 import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -406,7 +407,7 @@ def generate_comparisons(
             continue
 
         if short_var == 'wl':
-            y_title = f'Water Level<br>(<i>meters {datum}</i>)'
+            y_title = f'Water Level<br><i>meters ({datum})</i>' if datum else 'Water Level<br><i>meters</i>'
             unit = 'm'
         elif short_var == 'temp':
             y_title = 'Water Temperature<br>(<i>°C</i>)'
@@ -1538,6 +1539,42 @@ def _cf_xmin(values):
     return float(max(0.0, bound))
 
 
+def _compute_cleveland_dodge_offsets(points, min_sep):
+    """Return {model_key: y_offset} dodging only horizontally colliding markers on a row."""
+    if len(points) <= 1:
+        return {k: 0.0 for k, _ in points}
+
+    ordered = sorted(
+        enumerate(points), key=lambda item: (float(item[1][1]), item[0])
+    )
+    clusters = [[ordered[0]]]
+    for item in ordered[1:]:
+        prev_x = float(clusters[-1][-1][1][1])
+        curr_x = float(item[1][1])
+        if (curr_x - prev_x) < min_sep:
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+
+    templates = {
+        1: [0.0],
+        2: [-0.21, 0.21],
+        3: [-0.27, 0.0, 0.27],
+        4: [-0.34, -0.11, 0.11, 0.34],
+    }
+    offsets = {}
+    for cluster in clusters:
+        k = len(cluster)
+        if k in templates:
+            offs = templates[k]
+        else:
+            step = 0.68 / max(1, k - 1)
+            offs = [-0.34 + idx * step for idx in range(k)]
+        for (_, (m_key, _)), dy in zip(cluster, offs):
+            offsets[m_key] = dy
+    return offsets
+
+
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
 def _write_cleveland_summary_dotplot(
     bar_data,
@@ -1612,8 +1649,9 @@ def _write_cleveland_summary_dotplot(
     numeric_stat = numeric_stat.loc[best_idx].reset_index(drop=True)
     labels_best = df_plot['_label'].tolist()
 
-    # Reversed arrays so index 0 renders at the TOP of the horizontal dot plot
-    cat_best_top_down = list(reversed(labels_best))
+    n_stations = len(labels_best)
+    # Reversed row-index orders so row 0 (best skill) renders at the TOP (y = n_stations - 1)
+    order_best_bottom_up = list(reversed(range(n_stations)))
     if stat_key == 'rmse':
         worst_sorted = (
             df_plot['_worst_metric']
@@ -1631,12 +1669,8 @@ def _write_cleveland_summary_dotplot(
         .sort_values(ascending=False, kind='mergesort', na_position='last')
         .index
     )
-    cat_worst_top_down = list(
-        reversed(df_plot.loc[worst_sorted, '_label'].tolist())
-    )
-    cat_spread_top_down = list(
-        reversed(df_plot.loc[spread_sorted, '_label'].tolist())
-    )
+    order_worst_bottom_up = list(reversed(worst_sorted.tolist()))
+    order_spread_bottom_up = list(reversed(spread_sorted.tolist()))
 
     active_models = [
         m
@@ -1681,6 +1715,28 @@ def _write_cleveland_summary_dotplot(
         thresh_label = '90% Target'
         pass_x0, pass_x1 = 90.0, 100.0
 
+    top_margin = 116
+    bottom_margin = 72
+    plot_area_h = max(250, 28 * n_stations)
+    fig_height = plot_area_h + top_margin + bottom_margin
+    fig_width = 940
+    max_lbl_len = max((len(s) for s in labels_best), default=8)
+    left_margin = max(115, min(220, 14 + 8 * max_lbl_len))
+    plot_area_w = max(260.0, float(fig_width - left_margin - 255))
+
+    # Collision threshold (~11.0 px on X-axis for 12px markers): only dodge colliding clusters
+    min_sep_x = max(1e-9, (x_max - x_min) * (11.0 / plot_area_w))
+    dodge_by_row = []
+    row_points_list = []
+    for row_idx in range(n_stations):
+        pts = []
+        for m in active_models:
+            val = numeric_stat.loc[row_idx, m['key']]
+            if pd.notna(val) and math.isfinite(float(val)):
+                pts.append((m['key'], float(val)))
+        row_points_list.append(pts)
+        dodge_by_row.append(_compute_cleveland_dodge_offsets(pts, min_sep_x))
+
     fig = go.Figure()
 
     # Whisper-soft sage shading over the passing region
@@ -1705,29 +1761,36 @@ def _write_cleveland_summary_dotplot(
             annotation_font=dict(color=_CRIMSON, size=12, family=_PLOT_FONT),
         )
 
-    # Subtle neutral-slate horizontal tracks per station (shows inter-model spread
-    # without competing with Y-gridlines; ranked after models in legend)
-    seg_x = []
-    seg_y = []
-    for row_idx, st_label in enumerate(labels_best):
-        row_vals = [
-            float(numeric_stat.loc[row_idx, m['key']])
-            for m in active_models
-            if pd.notna(numeric_stat.loc[row_idx, m['key']])
-            and math.isfinite(float(numeric_stat.loc[row_idx, m['key']]))
-        ]
-        if len(row_vals) >= 2:
-            lo_v, hi_v = min(row_vals), max(row_vals)
-            seg_x.extend([lo_v, hi_v, None])
-            seg_y.extend([st_label, st_label, None])
+    def _build_spread_xy(row_order):
+        pos_map = {r_idx: float(y_i) for y_i, r_idx in enumerate(row_order)}
+        sx = []
+        sy = []
+        for row_idx, pts in enumerate(row_points_list):
+            base_y = pos_map[row_idx]
+            if len(pts) >= 2:
+                vals_only = [v for _, v in pts]
+                lo_v, hi_v = min(vals_only), max(vals_only)
+                if hi_v > lo_v:
+                    sx.extend([lo_v, hi_v, None])
+                    sy.extend([base_y, base_y, None])
+            offs = dodge_by_row[row_idx]
+            for m_key, x_v in pts:
+                dy = offs.get(m_key, 0.0)
+                if abs(dy) > 1e-6:
+                    sx.extend([x_v, x_v, None])
+                    sy.extend([base_y, round(base_y + dy, 4), None])
+        return sx, sy
 
-    if seg_x:
+    # Subtle neutral-slate horizontal tracks per station (plus vertical tie ticks when dodged)
+    seg_x, seg_y_best = _build_spread_xy(order_best_bottom_up)
+    has_spread_trace = bool(seg_x)
+    if has_spread_trace:
         fig.add_trace(
             go.Scatter(
                 x=seg_x,
-                y=seg_y,
+                y=seg_y_best,
                 mode='lines',
-                line=dict(color=_SPREAD_LINE, width=2.5),
+                line=dict(color=_SPREAD_LINE, width=2.2),
                 name='Model Spread',
                 legendrank=200,
                 showlegend=True,
@@ -1735,17 +1798,30 @@ def _write_cleveland_summary_dotplot(
             )
         )
 
-    # Tactile colored + shaped dot markers with crisp white halo
+    pos_best = {
+        r_idx: float(y_i) for y_i, r_idx in enumerate(order_best_bottom_up)
+    }
+    traced_model_rows = []
+
+    # Tactile colored + shaped dot markers with collision-only vertical dodging & translucency
     for m_idx, m in enumerate(active_models):
         s_vals = numeric_stat[m['key']]
-        valid_mask = s_vals.notna() & s_vals.apply(
-            lambda v: math.isfinite(float(v)) if pd.notna(v) else False
-        )
-        if not valid_mask.any():
+        valid_rows = [
+            r_idx
+            for r_idx in range(n_stations)
+            if pd.notna(s_vals.loc[r_idx])
+            and math.isfinite(float(s_vals.loc[r_idx]))
+        ]
+        if not valid_rows:
             continue
 
-        sub_df = df_plot.loc[valid_mask]
-        x_vals = [float(v) for v in s_vals.loc[valid_mask]]
+        traced_model_rows.append((m['key'], valid_rows))
+        sub_df = df_plot.loc[valid_rows]
+        x_vals = [float(s_vals.loc[r_idx]) for r_idx in valid_rows]
+        y_vals = [
+            round(pos_best[r_idx] + dodge_by_row[r_idx].get(m['key'], 0.0), 4)
+            for r_idx in valid_rows
+        ]
         y_labels = sub_df['_label'].tolist()
 
         depth_col = f"obs_water_depth_{m['key']}"
@@ -1762,6 +1838,13 @@ def _write_cleveland_summary_dotplot(
         else:
             statuses = ['Pass' if v >= 90.0 else 'Fail' for v in x_vals]
 
+        dodge_notes = [
+            '<br><i>Vertically dodged (overlapping)</i>'
+            if abs(dodge_by_row[r_idx].get(m['key'], 0.0)) > 1e-4
+            else ''
+            for r_idx in valid_rows
+        ]
+
         if base_var in ('cu', 'cu_dir'):
             custom = list(
                 zip(
@@ -1769,6 +1852,7 @@ def _write_cleveland_summary_dotplot(
                     [m['label']] * len(y_labels),
                     depths,
                     statuses,
+                    dodge_notes,
                 )
             )
             hover_tmpl = (
@@ -1776,6 +1860,7 @@ def _write_cleveland_summary_dotplot(
                 '<b>Model:</b> %{customdata[1]}<br>'
                 '<b>Obs depth:</b> %{customdata[2]} m<br>'
                 f'<b>{metric_title}:</b> {hover_val_str} (%{{customdata[3]}})'
+                '%{customdata[4]}'
                 '<extra></extra>'
             )
         else:
@@ -1784,19 +1869,21 @@ def _write_cleveland_summary_dotplot(
                     y_labels,
                     [m['label']] * len(y_labels),
                     statuses,
+                    dodge_notes,
                 )
             )
             hover_tmpl = (
                 '<b>Station:</b> %{customdata[0]}<br>'
                 '<b>Model:</b> %{customdata[1]}<br>'
                 f'<b>{metric_title}:</b> {hover_val_str} (%{{customdata[2]}})'
+                '%{customdata[3]}'
                 '<extra></extra>'
             )
 
         fig.add_trace(
             go.Scatter(
                 x=x_vals,
-                y=y_labels,
+                y=y_vals,
                 mode='markers',
                 name=m['label'],
                 legendrank=10 + m_idx,
@@ -1806,11 +1893,26 @@ def _write_cleveland_summary_dotplot(
                     symbol=m.get('symbol', 'circle'),
                     size=12,
                     color=m['color'],
-                    opacity=0.95,
-                    line=dict(color='white', width=1.6),
+                    opacity=0.86,
+                    line=dict(color='white', width=1.5),
                 ),
             )
         )
+
+    def _build_all_trace_ys(row_order):
+        pos_map = {r_idx: float(y_i) for y_i, r_idx in enumerate(row_order)}
+        ys = []
+        if has_spread_trace:
+            _, sy = _build_spread_xy(row_order)
+            ys.append(sy)
+        for m_key, v_rows in traced_model_rows:
+            ys.append(
+                [
+                    round(pos_map[r_idx] + dodge_by_row[r_idx].get(m_key, 0.0), 4)
+                    for r_idx in v_rows
+                ]
+            )
+        return ys
 
     # Three-tier typographic hierarchy aligned cleanly to the left edge of the plot area
     title_text = (
@@ -1822,36 +1924,41 @@ def _write_cleveland_summary_dotplot(
         f'{start_str} – {end_str} UTC</span>'
     )
 
-    n_stations = len(labels_best)
-    top_margin = 116
-    bottom_margin = 72
-    plot_area_h = max(250, 28 * n_stations)
-    fig_height = plot_area_h + top_margin + bottom_margin
-    fig_width = 940
-    max_lbl_len = max((len(s) for s in labels_best), default=8)
-    left_margin = max(115, min(220, 14 + 8 * max_lbl_len))
+    tickvals_y = list(range(n_stations))
+    ticktext_best = [labels_best[r_idx] for r_idx in order_best_bottom_up]
+    ticktext_worst = [labels_best[r_idx] for r_idx in order_worst_bottom_up]
+    ticktext_spread = [labels_best[r_idx] for r_idx in order_spread_bottom_up]
 
     # Unified right-hand control sidebar holding the shaded legend card on top
     # and the matching Sort Stations dropdown beneath it.
     sort_buttons = [
         dict(
             label=best_btn_label,
-            method='relayout',
-            args=[{'yaxis.categoryarray': cat_best_top_down}],
+            method='update',
+            args=[
+                {'y': _build_all_trace_ys(order_best_bottom_up)},
+                {'yaxis.ticktext': ticktext_best},
+            ],
         ),
         dict(
             label=worst_btn_label,
-            method='relayout',
-            args=[{'yaxis.categoryarray': cat_worst_top_down}],
+            method='update',
+            args=[
+                {'y': _build_all_trace_ys(order_worst_bottom_up)},
+                {'yaxis.ticktext': ticktext_worst},
+            ],
         ),
         dict(
             label='Largest Model Spread',
-            method='relayout',
-            args=[{'yaxis.categoryarray': cat_spread_top_down}],
+            method='update',
+            args=[
+                {'y': _build_all_trace_ys(order_spread_bottom_up)},
+                {'yaxis.ticktext': ticktext_spread},
+            ],
         ),
     ]
 
-    legend_px = 36 + 24 * (len(active_models) + (1 if seg_x else 0))
+    legend_px = 36 + 24 * (len(active_models) + (1 if has_spread_trace else 0))
     dropdown_label_y = max(0.18, 1.0 - (legend_px + 22.0) / plot_area_h)
     dropdown_menu_y = max(0.12, dropdown_label_y - (5.0 / plot_area_h))
 
@@ -1946,10 +2053,11 @@ def _write_cleveland_summary_dotplot(
     )
     fig.update_yaxes(
         title_text='Station',
-        type='category',
-        categoryorder='array',
-        categoryarray=cat_best_top_down,
-        dtick=1,
+        type='linear',
+        tickmode='array',
+        tickvals=tickvals_y,
+        ticktext=ticktext_best,
+        range=[-0.65, n_stations - 0.35],
         title_font=dict(family=_PLOT_FONT, color=_TEXT_PRIMARY, size=15),
         title_standoff=10,
         mirror=False,
@@ -2186,13 +2294,391 @@ def _interpolate_colorscale(val, cmin, cmax, colorscale):
     return colorscale[-1][1]
 
 
+def _downsample_timeseries_df(df, primary_col, max_points=320):
+    """Downsample a chronological DataFrame while preserving local min/max extrema."""
+    total = len(df)
+    if total <= max_points:
+        return df
+
+    n_buckets = max(2, max_points // 2)
+    vals = pd.to_numeric(df[primary_col], errors='coerce').tolist()
+    keep = {0, total - 1}
+
+    for b_idx in range(n_buckets):
+        lo = (b_idx * total) // n_buckets
+        hi = ((b_idx + 1) * total) // n_buckets
+        if hi <= lo:
+            continue
+        min_i = max_i = None
+        min_v = float('inf')
+        max_v = float('-inf')
+        for idx in range(lo, hi):
+            v = vals[idx]
+            if v is not None and pd.notna(v) and math.isfinite(float(v)):
+                fv = float(v)
+                if fv < min_v:
+                    min_v = fv
+                    min_i = idx
+                if fv > max_v:
+                    max_v = fv
+                    max_i = idx
+        if min_i is not None:
+            keep.add(min_i)
+        if max_i is not None:
+            keep.add(max_i)
+        if min_i is None and max_i is None:
+            keep.add(lo)
+
+    return df.iloc[sorted(keep)].reset_index(drop=True)
+
+
+def _parse_cu_candidate_tokens(candidates, prefix, cast_tokens):
+    """Extract (filepath, depth_bin_token, mid_str) tuples from candidate current pair files."""
+    parsed = []
+    for filepath in candidates:
+        base = os.path.basename(filepath)
+        if not base.startswith(prefix):
+            continue
+        rem = base[len(prefix) :]
+        mid_str = rem
+        for c_tok in cast_tokens:
+            marker = f'_{c_tok}_'
+            if marker in rem:
+                mid_str = rem.split(marker, 1)[0]
+                break
+        depth_tok = mid_str.split('_', 1)[0]
+        parsed.append((filepath, depth_tok, mid_str))
+    return parsed
+
+
+def _bin_sort_key(depth_tok):
+    """Sort key ordering depth-bin tokens ('4.5m', 'bin2', etc.) numerically."""
+    match = re.search(r'[-+]?\d+(?:\.\d+)?', str(depth_tok))
+    return (float(match.group(0)) if match else float('inf'), str(depth_tok))
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches
+def _match_pair_file_for_station_row(
+    row_s,
+    model,
+    sid,
+    pair_short_var,
+    cast,
+    cast_file,
+    pair_dir,
+    bin_rank=0,
+    total_bins=1,
+):
+    """Locate the paired .int file (and currents depth-bin token) matching a map station row."""
+    if not pair_dir or not os.path.isdir(pair_dir):
+        return None, ''
+
+    cast_tokens = list(dict.fromkeys([str(cast), str(cast_file)]))
+    candidates = []
+    for c_tok in cast_tokens:
+        pattern = os.path.join(
+            pair_dir,
+            f"{model['ofs']}_{pair_short_var}_{sid}_*_{c_tok}_{model['filetype']}_pair.int",
+        )
+        candidates.extend(glob.glob(pattern))
+    candidates = sorted(dict.fromkeys(candidates))
+    if not candidates:
+        return None, ''
+
+    node_raw = row_s.get(f"NODE_{model['key']}")
+    node_str = (
+        str(node_raw).strip()
+        if pd.notna(node_raw) and str(node_raw).strip() not in ('', 'nan', 'None')
+        else ''
+    )
+
+    if pair_short_var != 'cu':
+        if node_str and len(candidates) > 1:
+            for fp in candidates:
+                if f'_{node_str}_' in os.path.basename(fp):
+                    return fp, ''
+        return candidates[0], ''
+
+    prefix = f"{model['ofs']}_cu_{sid}_"
+    parsed = _parse_cu_candidate_tokens(candidates, prefix, cast_tokens)
+    if not parsed:
+        return candidates[0], ''
+
+    # 1. Exact NODE token match if NODE carries bin/node identifier
+    if node_str and len(parsed) > 1:
+        node_matches = [
+            item
+            for item in parsed
+            if item[2] == node_str or f'_{node_str}' in f'_{item[2]}_'
+        ]
+        if len(node_matches) == 1:
+            return node_matches[0][0], node_matches[0][1]
+
+    # 2. Numeric depth match against _bin_key (obs_water_depth)
+    bkey_raw = row_s.get('_bin_key', '')
+    if pd.notna(bkey_raw) and str(bkey_raw).strip():
+        try:
+            target_depth = float(str(bkey_raw).strip())
+            best_item = None
+            best_diff = float('inf')
+            for item in parsed:
+                cleaned = str(item[1]).strip().rstrip('mM')
+                try:
+                    cand_depth = float(cleaned)
+                except ValueError:
+                    continue
+                diff = abs(cand_depth - target_depth)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_item = item
+            if best_item is not None and best_diff <= 0.25:
+                return best_item[0], best_item[1]
+        except ValueError:
+            pass
+
+    # 3. Single candidate / single bin
+    if len(parsed) == 1 and total_bins == 1:
+        return parsed[0][0], parsed[0][1]
+
+    # 4. Rank-ordered fallback across sorted depth bins
+    parsed_sorted = sorted(parsed, key=lambda item: _bin_sort_key(item[1]))
+    pick = parsed_sorted[min(max(0, bin_rank), len(parsed_sorted) - 1)]
+    return pick[0], pick[1]
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
+def _load_map_station_timeseries(
+    map_df,
+    station_order,
+    models,
+    base_var,
+    unit_str,
+    cast,
+    cast_file,
+    comp_prefix,
+    pair_dir,
+    ts_dir,
+):
+    """Build compact per-station time-series payloads and standalone HTML links for the map panel."""
+    pair_short_var = 'cu' if base_var in ('cu', 'cu_dir') else base_var
+    is_cu_file = pair_short_var == 'cu'
+    is_cu_dir = base_var == 'cu_dir'
+    convert_to_knots = (
+        base_var == 'cu'
+        and unit_str
+        and ('knot' in unit_str.lower() or unit_str.strip().lower() == 'kt')
+    )
+
+    if is_cu_file:
+        col_names = [
+            'Julian',
+            'year',
+            'month',
+            'day',
+            'hour',
+            'minute',
+            'OBS_SPD',
+            'OFS_SPD',
+            'BIAS_SPD',
+            'OBS_DIR',
+            'OFS_DIR',
+            'BIAS_DIR',
+        ]
+    else:
+        col_names = [
+            'Julian',
+            'year',
+            'month',
+            'day',
+            'hour',
+            'minute',
+            'OBS',
+            'OFS',
+            'BIAS',
+        ]
+    date_cols = ['year', 'month', 'day', 'hour', 'minute']
+
+    # Precompute per-ID bin rank so multi-bin ADCP stations pair deterministically
+    rows_by_sid = {}
+    for row_idx, row_s in map_df.iterrows():
+        sid = str(row_s['ID'])
+        bkey = row_s.get('_bin_key', '')
+        try:
+            bnum = float(bkey) if pd.notna(bkey) and str(bkey).strip() else float(row_idx)
+        except ValueError:
+            bnum = float(row_idx)
+        rows_by_sid.setdefault(sid, []).append((bnum, row_idx))
+
+    bin_rank_map = {}
+    for sid, items in rows_by_sid.items():
+        sorted_items = sorted(items, key=lambda pair: (pair[0], pair[1]))
+        total_b = len(sorted_items)
+        for rank_i, (_, r_idx) in enumerate(sorted_items):
+            bin_rank_map[r_idx] = (rank_i, total_b)
+
+    ts_by_station = {}
+    has_any_ts = False
+
+    for row_idx, st_key in enumerate(station_order):
+        row_s = map_df.loc[row_idx]
+        sid = str(row_s['ID'])
+        b_rank, b_total = bin_rank_map.get(row_idx, (0, 1))
+
+        matched_files = []
+        matched_bin_tok = ''
+        for m in models:
+            fp, bin_tok = _match_pair_file_for_station_row(
+                row_s,
+                m,
+                sid,
+                pair_short_var,
+                cast,
+                cast_file,
+                pair_dir,
+                bin_rank=b_rank,
+                total_bins=b_total,
+            )
+            if fp:
+                matched_files.append((m, fp))
+                if bin_tok and not matched_bin_tok:
+                    matched_bin_tok = bin_tok
+
+        # Check standalone time_series HTML link if it exists on disk
+        ts_href = None
+        if ts_dir and os.path.isdir(ts_dir) and not is_cu_dir:
+            candidate_st_keys = []
+            if is_cu_file and matched_bin_tok:
+                candidate_st_keys.append(f'{sid}_{matched_bin_tok}')
+            bkey_str = str(row_s.get('_bin_key', '')).strip()
+            if is_cu_file and bkey_str:
+                candidate_st_keys.append(f'{sid}_{bkey_str}')
+            candidate_st_keys.append(sid)
+            for st_tok in dict.fromkeys(candidate_st_keys):
+                fname = f'{comp_prefix}_{pair_short_var}_{st_tok}_{cast_file}_timeseries.html'
+                if os.path.isfile(os.path.join(ts_dir, fname)):
+                    ts_href = f'../time_series/{fname}'
+                    break
+
+        ts_data = None
+        if matched_files:
+            merged_ts = None
+            obs_cols = []
+            model_cols = []
+            for m, fp in matched_files:
+                try:
+                    df_m = pd.read_csv(
+                        fp, sep=r'\s+', names=col_names, header=0
+                    )
+                    df_m['DateTime'] = pd.to_datetime(
+                        df_m[date_cols], errors='coerce'
+                    )
+                    df_m = df_m[df_m['DateTime'].notna()].drop_duplicates(
+                        subset=['DateTime']
+                    )
+                    if df_m.empty:
+                        continue
+
+                    if is_cu_file:
+                        if is_cu_dir:
+                            obs_s = pd.to_numeric(df_m['OBS_DIR'], errors='coerce')
+                            ofs_s = pd.to_numeric(df_m['OFS_DIR'], errors='coerce')
+                        else:
+                            scale = 1.943844 if convert_to_knots else 1.0
+                            obs_s = pd.to_numeric(df_m['OBS_SPD'], errors='coerce') * scale
+                            ofs_s = pd.to_numeric(df_m['OFS_SPD'], errors='coerce') * scale
+                    else:
+                        obs_s = pd.to_numeric(df_m['OBS'], errors='coerce')
+                        ofs_s = pd.to_numeric(df_m['OFS'], errors='coerce')
+
+                    obs_col = f"_obs_{m['key']}"
+                    m_col = m['key']
+                    part = pd.DataFrame(
+                        {
+                            'DateTime': df_m['DateTime'],
+                            obs_col: obs_s,
+                            m_col: ofs_s,
+                        }
+                    )
+                    obs_cols.append(obs_col)
+                    model_cols.append(m_col)
+                    if merged_ts is None:
+                        merged_ts = part
+                    else:
+                        merged_ts = pd.merge(
+                            merged_ts, part, on='DateTime', how='outer'
+                        )
+                except (OSError, ValueError, KeyError, pd.errors.ParserError):
+                    continue
+
+            if merged_ts is not None and not merged_ts.empty and model_cols:
+                merged_ts = merged_ts.sort_values(
+                    by='DateTime', kind='mergesort'
+                ).reset_index(drop=True)
+                merged_ts['OBS'] = (
+                    merged_ts[obs_cols].bfill(axis=1).iloc[:, 0]
+                )
+                valid_mask = (
+                    merged_ts['OBS'].notna()
+                    & merged_ts[model_cols].notna().any(axis=1)
+                )
+                merged_ts = merged_ts[valid_mask].reset_index(drop=True)
+
+                if not merged_ts.empty:
+                    sub_ts = _downsample_timeseries_df(
+                        merged_ts, 'OBS', max_points=320
+                    )
+                    models_dict = {}
+                    for m_col in model_cols:
+                        if sub_ts[m_col].notna().any():
+                            models_dict[m_col] = [
+                                round(float(v), 3)
+                                if pd.notna(v) and math.isfinite(float(v))
+                                else None
+                                for v in sub_ts[m_col]
+                            ]
+                    if models_dict:
+                        ts_data = {
+                            't': sub_ts['DateTime']
+                            .dt.strftime('%Y-%m-%dT%H:%M')
+                            .tolist(),
+                            'obs': [
+                                round(float(v), 3)
+                                if pd.notna(v) and math.isfinite(float(v))
+                                else None
+                                for v in sub_ts['OBS']
+                            ],
+                            'models': models_dict,
+                        }
+
+        if ts_data is not None or ts_href is not None:
+            has_any_ts = True
+        ts_by_station[st_key] = {
+            'ts': ts_data,
+            'ts_href': ts_href,
+        }
+
+    return ts_by_station, has_any_ts
+
+
+_MAP_VAR_LABELS = {
+    'water_level': 'Water Level',
+    'water_temperature': 'Water Temperature',
+    'temperature': 'Water Temperature',
+    'salinity': 'Salinity',
+    'currents': 'Current Speed',
+    'currents_dir': 'Current Direction',
+    'water_level_hw': 'Water Level (High Tide)',
+    'water_level_lw': 'Water Level (Low Tide)',
+}
+
+
 def _write_interactive_comparison_map_html(
     fig_map,
     out_path,
     payload,
     page_title,
 ):
-    """Write self-contained HTML pairing the Option 2 map with a synchronized Cleveland inspector."""
+    """Write self-contained HTML pairing the Master Map with a synchronized station inspector."""
     stem = os.path.basename(out_path).removesuffix('.html')
     map_div_id = 'ofs-comparison-map'
     plot_html = fig_map.to_html(
@@ -2204,8 +2690,8 @@ def _write_interactive_comparison_map_html(
             'toImageButtonOptions': {
                 'format': 'png',
                 'filename': stem,
-                'height': int(getattr(fig_map.layout, 'height', 600) or 600),
-                'width': 980,
+                'height': int(getattr(fig_map.layout, 'height', 655) or 655),
+                'width': 780,
                 'scale': _PNG_EXPORT_SCALE,
             },
         },
@@ -2230,12 +2716,12 @@ def _write_interactive_comparison_map_html(
       font-family: '{_PLOT_FONT}', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     }}
     .dashboard-wrap {{
-      max-width: 1360px;
+      max-width: 1320px;
       width: 100%;
       margin: 0 auto;
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 360px;
-      gap: 16px;
+      grid-template-columns: minmax(0, 1.1fr) minmax(460px, 0.9fr);
+      gap: 18px;
       align-items: start;
     }}
     .map-pane {{
@@ -2255,12 +2741,15 @@ def _write_interactive_comparison_map_html(
       width: 100% !important;
       max-width: 100% !important;
     }}
+    .map-plot-wrap .hoverlayer {{
+      display: none !important;
+    }}
     .map-toolbar {{
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
-      gap: 8px 14px;
+      gap: 8px 12px;
       padding: 8px 12px;
       background: #f8fafc;
       border: 1px solid #e2e8f0;
@@ -2269,7 +2758,7 @@ def _write_interactive_comparison_map_html(
     .ctrl-group {{
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       font-size: 12px;
       color: {_TEXT_SECONDARY};
     }}
@@ -2278,7 +2767,18 @@ def _write_interactive_comparison_map_html(
       color: {_TEXT_MUTED};
       text-transform: uppercase;
       letter-spacing: 0.04em;
-      font-size: 11px;
+      font-size: 10.5px;
+    }}
+    .toolbar-select {{
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      color: {_TEXT_PRIMARY};
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 4px 10px;
+      cursor: pointer;
     }}
     .seg-bar {{
       display: inline-flex;
@@ -2292,9 +2792,9 @@ def _write_interactive_comparison_map_html(
       background: transparent;
       color: {_TEXT_SECONDARY};
       font-family: inherit;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 600;
-      padding: 5px 10px;
+      padding: 5px 9px;
       border-radius: 5px;
       cursor: pointer;
       transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
@@ -2314,10 +2814,10 @@ def _write_interactive_comparison_map_html(
       background: #f8fafc;
       border: 1px solid #e2e8f0;
       border-radius: 10px;
-      padding: 14px 15px;
+      padding: 15px 18px;
       display: flex;
       flex-direction: column;
-      gap: 11px;
+      gap: 12px;
     }}
     .insp-top {{
       display: flex;
@@ -2413,8 +2913,21 @@ def _write_interactive_comparison_map_html(
     }}
     .cv-svg {{
       width: 100%;
-      height: 60px;
+      height: 68px;
       display: block;
+    }}
+    .cv-dot {{
+      cursor: pointer;
+      transition: opacity 0.14s ease;
+    }}
+    .cv-svg.has-focus .cv-dot {{
+      opacity: 0.22;
+    }}
+    .cv-svg.has-focus .cv-dot.is-focus {{
+      opacity: 1;
+    }}
+    .insp-table tbody tr.is-focus td {{
+      background: #eff6ff;
     }}
     .insp-key {{
       display: flex;
@@ -2422,8 +2935,11 @@ def _write_interactive_comparison_map_html(
       align-items: center;
       gap: 6px 12px;
       font-size: 11px;
-      color: {_TEXT_MUTED};
-      padding: 2px 2px 0 2px;
+      color: {_TEXT_SECONDARY};
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 7px;
+      padding: 6px 10px;
     }}
     .insp-key-item {{
       display: inline-flex;
@@ -2437,14 +2953,14 @@ def _write_interactive_comparison_map_html(
       border: 1px solid #e2e8f0;
       border-radius: 8px;
       overflow: hidden;
-      font-size: 11.5px;
+      font-size: 12px;
     }}
     .insp-table th {{
       background: #f1f5f9;
       color: {_TEXT_SECONDARY};
       font-weight: 700;
       text-align: right;
-      padding: 6px 7px;
+      padding: 7px 10px;
       border-bottom: 1px solid #e2e8f0;
     }}
     .insp-table th:first-child {{
@@ -2455,7 +2971,7 @@ def _write_interactive_comparison_map_html(
       background: #eff6ff;
     }}
     .insp-table td {{
-      padding: 5px 7px;
+      padding: 6px 10px;
       text-align: right;
       border-bottom: 1px solid #f1f5f9;
       color: {_TEXT_PRIMARY};
@@ -2493,14 +3009,136 @@ def _write_interactive_comparison_map_html(
       margin-left: 4px;
       vertical-align: middle;
     }}
+    .ts-card {{
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 8px 10px 6px 10px;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
+    }}
+    .ts-card-hdr {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 4px;
+    }}
+    .ts-card.collapsed .ts-card-hdr {{
+      margin-bottom: 0;
+    }}
+    .ts-hdr-left {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }}
+    .ts-card-title {{
+      font-size: 12.5px;
+      font-weight: 700;
+      color: {_TEXT_PRIMARY};
+      white-space: nowrap;
+    }}
+    .ts-obs-chip {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: {_TEXT_SECONDARY};
+      white-space: nowrap;
+    }}
+    .ts-obs-swatch {{
+      display: inline-block;
+      width: 11px;
+      height: 2px;
+      background: {_TEXT_PRIMARY};
+      border-radius: 1px;
+    }}
+    .ts-hdr-right {{
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }}
+    .ts-seg-bar {{
+      display: inline-flex;
+      background: #e2e8f0;
+      padding: 1.5px;
+      border-radius: 5px;
+      gap: 1px;
+    }}
+    .ts-seg-btn {{
+      border: none;
+      background: transparent;
+      color: {_TEXT_SECONDARY};
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 4px;
+      cursor: pointer;
+      line-height: 1.3;
+    }}
+    .ts-seg-btn.active {{
+      background: #ffffff;
+      color: {_TEXT_PRIMARY};
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+    }}
+    .ts-full-link {{
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #0072b2;
+      text-decoration: none;
+      padding: 2px 4px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }}
+    .ts-full-link:hover {{
+      background: #eff6ff;
+      text-decoration: underline;
+    }}
+    .ts-collapse-btn {{
+      border: 1px solid #e2e8f0;
+      background: #f8fafc;
+      color: {_TEXT_SECONDARY};
+      font-size: 10px;
+      line-height: 1;
+      width: 20px;
+      height: 20px;
+      border-radius: 4px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+    }}
+    .ts-collapse-btn:hover {{
+      background: #e2e8f0;
+      color: {_TEXT_PRIMARY};
+    }}
+    .ts-plot-box {{
+      width: 100%;
+      height: 210px;
+    }}
+    .ts-empty-msg {{
+      width: 100%;
+      height: 210px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      font-size: 11.5px;
+      color: {_TEXT_MUTED};
+      font-style: italic;
+      text-align: center;
+      padding: 0 12px;
+    }}
     .insp-foot {{
       margin-top: auto;
       font-size: 11px;
       color: {_TEXT_MUTED};
       line-height: 1.4;
-      padding-top: 4px;
+      padding-top: 2px;
     }}
-    @media (max-width: 960px) {{
+    @media (max-width: 1040px) {{
       .dashboard-wrap {{ grid-template-columns: minmax(0, 1fr); }}
       .inspector-pane {{ width: 100%; }}
     }}
@@ -2510,6 +3148,10 @@ def _write_interactive_comparison_map_html(
   <div class="dashboard-wrap">
     <div class="map-pane">
       <div class="map-toolbar">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Variable</span>
+          <select class="toolbar-select" id="var-select"></select>
+        </div>
         <div class="ctrl-group">
           <span class="ctrl-label">Statistic</span>
           <div class="seg-bar" id="stat-seg-bar"></div>
@@ -2539,14 +3181,34 @@ def _write_interactive_comparison_map_html(
         <label for="insp-station-select"><b>Jump to:</b></label>
         <select id="insp-station-select"></select>
       </div>
-      <div class="cleveland-cards" id="insp-cards"></div>
-      <table class="insp-table" id="insp-table"></table>
       <div class="insp-key">
         <span class="insp-key-item"><svg width="16" height="10" viewBox="0 0 16 10"><line x1="1" y1="5" x2="15" y2="5" stroke="{_SPREAD_LINE}" stroke-width="2.5" stroke-linecap="round" /></svg>Spread</span>
         <span class="insp-key-item"><svg width="10" height="10" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="{_CRIMSON}" stroke-width="2" /></svg>Target</span>
         <span class="insp-key-item"><span class="pf-dot pf-pass" style="margin-left:0"></span>Pass</span>
         <span class="insp-key-item"><span class="pf-dot pf-fail" style="margin-left:0"></span>Fail</span>
         <span class="insp-key-item"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6" fill="rgba(15, 23, 42, 0.18)" /><circle cx="7" cy="7" r="4.5" fill="none" stroke="{_TEXT_PRIMARY}" stroke-width="1.8" /><circle cx="7" cy="7" r="2.2" fill="{_TEXT_MUTED}" /></svg>Selected</span>
+      </div>
+      <table class="insp-table" id="insp-table"></table>
+      <div class="cleveland-cards" id="insp-cards"></div>
+      <div class="ts-card" id="insp-ts-card">
+        <div class="ts-card-hdr">
+          <div class="ts-hdr-left">
+            <span class="ts-card-title" id="ts-card-title">Time Series</span>
+            <span class="ts-obs-chip" id="ts-obs-chip"><span class="ts-obs-swatch"></span>Obs</span>
+          </div>
+          <div class="ts-hdr-right">
+            <div class="ts-seg-bar" id="ts-mode-bar">
+              <button type="button" class="ts-seg-btn active" data-tsmode="series">Series</button>
+              <button type="button" class="ts-seg-btn" data-tsmode="error">Error</button>
+            </div>
+            <a class="ts-full-link" id="ts-full-link" href="#" target="_blank" rel="noopener" style="display:none" title="Open full interactive time series in a new tab">Full &#8599;</a>
+            <button type="button" class="ts-collapse-btn" id="ts-collapse-btn" title="Collapse or expand time series">&#9662;</button>
+          </div>
+        </div>
+        <div id="ts-card-body">
+          <div class="ts-plot-box" id="insp-ts-plot"></div>
+          <div class="ts-empty-msg" id="insp-ts-empty">Paired time series not available for this station</div>
+        </div>
       </div>
       <div class="insp-foot" id="insp-foot"></div>
     </aside>
@@ -2556,6 +3218,7 @@ def _write_interactive_comparison_map_html(
   (function() {{
     const DATA = {payload_json};
     const gd = document.getElementById('{map_div_id}');
+    const varSelectEl = document.getElementById('var-select');
     const statSegBar = document.getElementById('stat-seg-bar');
     const modeSegBar = document.getElementById('mode-seg-bar');
     const stationNameEl = document.getElementById('insp-station-name');
@@ -2565,12 +3228,29 @@ def _write_interactive_comparison_map_html(
     const selectEl = document.getElementById('insp-station-select');
     const cardsEl = document.getElementById('insp-cards');
     const tableEl = document.getElementById('insp-table');
+    const tsCardEl = document.getElementById('insp-ts-card');
+    const tsCardTitleEl = document.getElementById('ts-card-title');
+    const tsObsChipEl = document.getElementById('ts-obs-chip');
+    const tsModeBarEl = document.getElementById('ts-mode-bar');
+    const tsFullLinkEl = document.getElementById('ts-full-link');
+    const tsCollapseBtnEl = document.getElementById('ts-collapse-btn');
+    const tsCardBodyEl = document.getElementById('ts-card-body');
+    const tsPlotEl = document.getElementById('insp-ts-plot');
+    const tsEmptyEl = document.getElementById('insp-ts-empty');
     const footEl = document.getElementById('insp-foot');
 
-    let activeStat = DATA.initial_stat;
+    let activeVar = DATA.initial_var;
+    let activeStat = DATA.variables[activeVar].initial_stat;
     let activeMode = DATA.initial_mode || 'best_model';
-    let currentStation = DATA.default_station;
+    let activeTsMode = 'series';
+    let tsCollapsed = false;
+    let hoverRafId = null;
+    let currentStation = DATA.variables[activeVar].default_station;
     let pinnedStation = null;
+
+    function curVar() {{
+      return DATA.variables[activeVar];
+    }}
 
     function esc(s) {{
       return String(s).replace(/[&<>"']/g, function(ch) {{
@@ -2578,12 +3258,15 @@ def _write_interactive_comparison_map_html(
       }});
     }}
 
-    function markerShapeSvg(symbol, color, cx, cy, r) {{
+    function markerShapeSvg(symbol, color, cx, cy, r, fillOpacity) {{
       const x = Number(cx);
       const y = Number(cy);
       const rad = Number(r);
       const stroke = '#ffffff';
       const sw = 1.5;
+      const opAttr = (fillOpacity !== undefined && fillOpacity !== null)
+        ? ' fill-opacity="' + Number(fillOpacity).toFixed(2) + '"'
+        : '';
       if (symbol === 'diamond') {{
         const d = rad * 1.18;
         const pts = [
@@ -2592,11 +3275,11 @@ def _write_interactive_comparison_map_html(
           x.toFixed(1) + ',' + (y + d).toFixed(1),
           (x - d).toFixed(1) + ',' + y.toFixed(1)
         ].join(' ');
-        return '<polygon points="' + pts + '" fill="' + color + '" stroke="' + stroke + '" stroke-width="' + sw + '" />';
+        return '<polygon points="' + pts + '" fill="' + color + '"' + opAttr + ' stroke="' + stroke + '" stroke-width="' + sw + '" />';
       }}
       if (symbol === 'square') {{
         const s = rad * 1.75;
-        return '<rect x="' + (x - s / 2).toFixed(1) + '" y="' + (y - s / 2).toFixed(1) + '" width="' + s.toFixed(1) + '" height="' + s.toFixed(1) + '" fill="' + color + '" stroke="' + stroke + '" stroke-width="' + sw + '" />';
+        return '<rect x="' + (x - s / 2).toFixed(1) + '" y="' + (y - s / 2).toFixed(1) + '" width="' + s.toFixed(1) + '" height="' + s.toFixed(1) + '" fill="' + color + '"' + opAttr + ' stroke="' + stroke + '" stroke-width="' + sw + '" />';
       }}
       if (symbol === 'triangle-up') {{
         const h = rad * 1.25;
@@ -2606,9 +3289,48 @@ def _write_interactive_comparison_map_html(
           (x + w).toFixed(1) + ',' + (y + h * 0.8).toFixed(1),
           (x - w).toFixed(1) + ',' + (y + h * 0.8).toFixed(1)
         ].join(' ');
-        return '<polygon points="' + pts + '" fill="' + color + '" stroke="' + stroke + '" stroke-width="' + sw + '" />';
+        return '<polygon points="' + pts + '" fill="' + color + '"' + opAttr + ' stroke="' + stroke + '" stroke-width="' + sw + '" />';
       }}
-      return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="' + rad.toFixed(1) + '" fill="' + color + '" stroke="' + stroke + '" stroke-width="' + sw + '" />';
+      return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="' + rad.toFixed(1) + '" fill="' + color + '"' + opAttr + ' stroke="' + stroke + '" stroke-width="' + sw + '" />';
+    }}
+
+    function computeSvgDodgeOffsets(pts, minSepPx) {{
+      if (!pts || pts.length <= 1) {{
+        const zeroMap = {{}};
+        (pts || []).forEach(function(p) {{ zeroMap[p.m.key] = 0; }});
+        return zeroMap;
+      }}
+      const ordered = pts.slice().sort(function(a, b) {{
+        return (a.x - b.x) || (a.idx - b.idx);
+      }});
+      const clusters = [[ordered[0]]];
+      for (let i = 1; i < ordered.length; i++) {{
+        const prev = clusters[clusters.length - 1];
+        if ((ordered[i].x - prev[prev.length - 1].x) < minSepPx) {{
+          prev.push(ordered[i]);
+        }} else {{
+          clusters.push([ordered[i]]);
+        }}
+      }}
+      const templates = {{
+        1: [0],
+        2: [-5.2, 5.2],
+        3: [-6.6, 0, 6.6],
+        4: [-8.1, -2.7, 2.7, 8.1]
+      }};
+      const out = {{}};
+      clusters.forEach(function(cl) {{
+        const k = cl.length;
+        let offs = templates[k];
+        if (!offs) {{
+          const step = 16.2 / Math.max(1, k - 1);
+          offs = cl.map(function(_, idx) {{ return -8.1 + idx * step; }});
+        }}
+        cl.forEach(function(item, idx) {{
+          out[item.m.key] = offs[idx];
+        }});
+      }});
+      return out;
     }}
 
     function fmtVal(statKey, val, meta) {{
@@ -2625,18 +3347,31 @@ def _write_interactive_comparison_map_html(
       return Number(val).toFixed(2);
     }}
 
+    function populateVarDropdown() {{
+      varSelectEl.innerHTML = '';
+      DATA.var_order.forEach(function(vk) {{
+        const opt = document.createElement('option');
+        opt.value = vk;
+        opt.textContent = DATA.variables[vk].display;
+        varSelectEl.appendChild(opt);
+      }});
+      varSelectEl.value = activeVar;
+    }}
+
     function renderToolbar() {{
+      const vData = curVar();
+      varSelectEl.value = activeVar;
       statSegBar.innerHTML = '';
-      DATA.stat_order.forEach(function(sk) {{
+      vData.stat_order.forEach(function(sk) {{
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'seg-btn' + (sk === activeStat ? ' active' : '');
         btn.dataset.stat = sk;
-        btn.textContent = DATA.stat_meta[sk].display;
+        btn.textContent = vData.stat_meta[sk].display;
         btn.addEventListener('click', function() {{
           if (activeStat !== sk) {{
             activeStat = sk;
-            applyMapView();
+            applyMapView(false);
           }}
         }});
         statSegBar.appendChild(btn);
@@ -2650,10 +3385,11 @@ def _write_interactive_comparison_map_html(
 
     function updateSelectionMarker(panToStation) {{
       const selTraces = DATA.selection_traces;
+      const vData = curVar();
       if (!gd || typeof Plotly === 'undefined' || !selTraces || selTraces.length !== 4) {{
         return;
       }}
-      if (!pinnedStation || !DATA.stations[pinnedStation]) {{
+      if (!pinnedStation || !vData.stations[pinnedStation]) {{
         Plotly.restyle(gd, {{
           lon: [[], [], [], []],
           lat: [[], [], [], []],
@@ -2662,16 +3398,13 @@ def _write_interactive_comparison_map_html(
         return;
       }}
 
-      const st = DATA.stations[pinnedStation];
+      const st = vData.stations[pinnedStation];
       if (st.lat === null || st.lon === null) return;
       const stStat = st.stats && st.stats[activeStat];
       const dotSize = (stStat && stStat.marker_size) ? Number(stStat.marker_size) : 14.0;
       const dotColor = stStat
         ? (activeMode === 'spread' ? (stStat.spread_color || '{_TIE_COLOR}') : (stStat.best_color || '{_TIE_COLOR}'))
         : '{_TIE_COLOR}';
-      const hoverHtml = (stStat && stStat.hover_html)
-        ? stStat.hover_html
-        : ('<b>Station:</b> ' + esc(st.label) + '<br><i>No data for this statistic</i>');
 
       Plotly.restyle(gd, {{
         lon: [[st.lon], [st.lon], [st.lon]],
@@ -2685,7 +3418,7 @@ def _write_interactive_comparison_map_html(
         lat: [[st.lat]],
         'marker.size': [[dotSize]],
         'marker.color': [dotColor],
-        customdata: [[[pinnedStation, hoverHtml]]],
+        customdata: [[[pinnedStation]]],
         visible: [true]
       }}, [selTraces[3]]);
 
@@ -2696,22 +3429,27 @@ def _write_interactive_comparison_map_html(
       }}
     }}
 
-    function applyMapView() {{
-      const viewKey = activeStat + '__' + activeMode;
+    function applyMapView(isVarSwitch) {{
+      const vData = curVar();
+      const viewKey = activeVar + '__' + activeStat + '__' + activeMode;
       const traceIdxs = DATA.view_traces[viewKey] || [];
       const visArr = new Array(DATA.total_traces).fill(false);
       traceIdxs.forEach(function(i) {{ visArr[i] = true; }});
-      if (pinnedStation && DATA.selection_traces) {{
+      if (pinnedStation && vData.stations[pinnedStation] && DATA.selection_traces) {{
         DATA.selection_traces.forEach(function(i) {{ visArr[i] = true; }});
       }}
       const newTitle = DATA.view_titles[viewKey] || '';
-      const showLegend = (activeMode === 'best_model');
+      const layoutUpdate = {{
+        'title.text': newTitle,
+        'showlegend': (activeMode === 'best_model')
+      }};
+      if (isVarSwitch && !pinnedStation && vData.map_center) {{
+        layoutUpdate['map.center'] = vData.map_center;
+        layoutUpdate['map.zoom'] = vData.map_zoom;
+      }}
 
       if (gd && typeof Plotly !== 'undefined') {{
-        Plotly.update(gd, {{ visible: visArr }}, {{
-          'title.text': newTitle,
-          'showlegend': showLegend
-        }});
+        Plotly.update(gd, {{ visible: visArr }}, layoutUpdate);
       }}
       renderToolbar();
       renderFooter();
@@ -2728,23 +3466,26 @@ def _write_interactive_comparison_map_html(
     }}
 
     function populateSelector() {{
+      const vData = curVar();
       selectEl.innerHTML = '';
       const placeholder = document.createElement('option');
       placeholder.value = '';
       placeholder.textContent = 'Select a station…';
       selectEl.appendChild(placeholder);
-      DATA.station_order.forEach(function(stKey) {{
+      vData.station_order.forEach(function(stKey) {{
         const opt = document.createElement('option');
         opt.value = stKey;
-        opt.textContent = DATA.stations[stKey].label;
+        opt.textContent = vData.stations[stKey].label;
         selectEl.appendChild(opt);
       }});
     }}
 
     function buildMiniClevelandSvg(statKey, stStat, meta) {{
-      const W = 340, H = 60;
-      const padL = 16, padR = 16;
-      const trackY = 27;
+      const W = 460, H = 68;
+      const padL = 20, padR = 20;
+      const trackY = 26;
+      const baseY = 46;
+      const tickY = 60;
       const lo = meta.range[0], hi = meta.range[1];
       const span = (hi - lo) || 1;
       function xPos(v) {{
@@ -2754,60 +3495,74 @@ def _write_interactive_comparison_map_html(
 
       let svg = '<svg class="cv-svg" viewBox="0 0 ' + W + ' ' + H + '">';
 
-      // Subtle sage passing zone
       if (meta.pass_range && meta.pass_range.length === 2) {{
         const px0 = xPos(meta.pass_range[0]);
         const px1 = xPos(meta.pass_range[1]);
         if (px1 > px0) {{
-          svg += '<rect x="' + px0.toFixed(1) + '" y="8" width="' + (px1 - px0).toFixed(1) + '" height="35" fill="{_PASS_TINT}" />';
+          svg += '<rect x="' + px0.toFixed(1) + '" y="6" width="' + (px1 - px0).toFixed(1) + '" height="40" fill="{_PASS_TINT}" />';
         }}
       }}
 
-      // Horizontal dotted guide rail
       svg += '<line x1="' + padL + '" y1="' + trackY + '" x2="' + (W - padR) + '" y2="' + trackY + '" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="2,3" />';
 
-      // Zero line for bias
       if (statKey === 'bias' && lo < 0 && hi > 0) {{
         const zx = xPos(0);
-        svg += '<line x1="' + zx.toFixed(1) + '" y1="9" x2="' + zx.toFixed(1) + '" y2="43" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,2" />';
+        svg += '<line x1="' + zx.toFixed(1) + '" y1="7" x2="' + zx.toFixed(1) + '" y2="' + baseY + '" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,2" />';
       }}
 
-      // Solid crimson target threshold line(s)
       if (meta.thresholds && meta.thresholds.length) {{
         meta.thresholds.forEach(function(tVal) {{
           const tx = xPos(tVal);
-          svg += '<line x1="' + tx.toFixed(1) + '" y1="7" x2="' + tx.toFixed(1) + '" y2="43" stroke="{_CRIMSON}" stroke-width="1.8" />';
+          svg += '<line x1="' + tx.toFixed(1) + '" y1="6" x2="' + tx.toFixed(1) + '" y2="' + baseY + '" stroke="{_CRIMSON}" stroke-width="1.8" />';
         }});
       }}
 
-      // Neutral slate inter-model spread track
       if (stStat && stStat.min_val !== null && stStat.max_val !== null && stStat.max_val > stStat.min_val) {{
         const sx0 = xPos(stStat.min_val);
         const sx1 = xPos(stStat.max_val);
         svg += '<line x1="' + sx0.toFixed(1) + '" y1="' + trackY + '" x2="' + sx1.toFixed(1) + '" y2="' + trackY + '" stroke="{_SPREAD_LINE}" stroke-width="3" stroke-linecap="round" />';
       }}
 
-      // Shaped colored model markers (pass numeric xPos so diamond/triangle math stays numeric)
       if (stStat && stStat.values) {{
-        DATA.models.forEach(function(m) {{
+        const pts = [];
+        DATA.models.forEach(function(m, idx) {{
           const v = stStat.values[m.key];
           if (v !== null && v !== undefined && !isNaN(v)) {{
-            svg += markerShapeSvg(m.symbol, m.color, xPos(v), trackY, 6.0);
+            pts.push({{ m: m, v: Number(v), x: xPos(Number(v)), idx: idx }});
           }}
+        }});
+        const dodgeMap = computeSvgDodgeOffsets(pts, 9.5);
+
+        // Draw subtle vertical tie/dodge ticks back to the station rail behind markers
+        pts.forEach(function(pt) {{
+          const dy = dodgeMap[pt.m.key] || 0;
+          if (Math.abs(dy) > 0.5) {{
+            svg += '<line x1="' + pt.x.toFixed(1) + '" y1="' + trackY + '" x2="' + pt.x.toFixed(1) + '" y2="' + (trackY + dy).toFixed(1) + '" stroke="{_SPREAD_LINE}" stroke-width="1.4" />';
+          }}
+        }});
+
+        pts.forEach(function(pt) {{
+          const dy = dodgeMap[pt.m.key] || 0;
+          const pf = stStat.passed ? stStat.passed[pt.m.key] : null;
+          const pfTxt = (pf === null || pf === undefined) ? '' : (pf ? ' (Pass)' : ' (Fail)');
+          const tip = pt.m.short + ': ' + fmtVal(statKey, pt.v, meta) + pfTxt;
+          svg += '<g class="cv-dot" data-mkey="' + esc(pt.m.key) + '">' +
+            '<title>' + esc(tip) + '</title>' +
+            markerShapeSvg(pt.m.symbol, pt.m.color, pt.x, trackY + dy, 5.8, 0.86) +
+          '</g>';
         }});
       }}
 
-      // Axis baseline & tick labels
-      svg += '<line x1="' + padL + '" y1="43" x2="' + (W - padR) + '" y2="43" stroke="#cbd5e1" stroke-width="1" />';
-      svg += '<text x="' + padL + '" y="56" font-size="10.5" fill="{_TEXT_MUTED}" text-anchor="start">' + esc(fmtTick(statKey, lo)) + '</text>';
-      svg += '<text x="' + (W - padR) + '" y="56" font-size="10.5" fill="{_TEXT_MUTED}" text-anchor="end">' + esc(fmtTick(statKey, hi)) + '</text>';
+      svg += '<line x1="' + padL + '" y1="' + baseY + '" x2="' + (W - padR) + '" y2="' + baseY + '" stroke="#cbd5e1" stroke-width="1" />';
+      svg += '<text x="' + padL + '" y="' + tickY + '" font-size="10.5" fill="{_TEXT_MUTED}" text-anchor="start">' + esc(fmtTick(statKey, lo)) + '</text>';
+      svg += '<text x="' + (W - padR) + '" y="' + tickY + '" font-size="10.5" fill="{_TEXT_MUTED}" text-anchor="end">' + esc(fmtTick(statKey, hi)) + '</text>';
       if (meta.thresholds && meta.thresholds.length === 1) {{
         const tx = xPos(meta.thresholds[0]);
         if (tx > padL + 34 && tx < W - padR - 34) {{
-          svg += '<text x="' + tx.toFixed(1) + '" y="56" font-size="10.5" font-weight="600" fill="{_CRIMSON}" text-anchor="middle">' + esc(fmtTick(statKey, meta.thresholds[0])) + '</text>';
+          svg += '<text x="' + tx.toFixed(1) + '" y="' + tickY + '" font-size="10.5" font-weight="600" fill="{_CRIMSON}" text-anchor="middle">' + esc(fmtTick(statKey, meta.thresholds[0])) + '</text>';
         }}
       }} else if (statKey === 'bias' && lo < 0 && hi > 0) {{
-        svg += '<text x="' + xPos(0).toFixed(1) + '" y="56" font-size="10.5" fill="{_TEXT_MUTED}" text-anchor="middle">0</text>';
+        svg += '<text x="' + xPos(0).toFixed(1) + '" y="' + tickY + '" font-size="10.5" fill="{_TEXT_MUTED}" text-anchor="middle">0</text>';
       }}
 
       svg += '</svg>';
@@ -2815,7 +3570,8 @@ def _write_interactive_comparison_map_html(
     }}
 
     function renderStation(stKey) {{
-      const st = DATA.stations[stKey];
+      const vData = curVar();
+      const st = vData.stations[stKey];
       if (!st) return;
       currentStation = stKey;
       selectEl.value = pinnedStation ? pinnedStation : '';
@@ -2837,22 +3593,22 @@ def _write_interactive_comparison_map_html(
       coordsEl.textContent = coordBits.join(' \u2022 ');
 
       if (pinnedStation) {{
-        kickerEl.textContent = 'Pinned Station Breakdown';
+        kickerEl.textContent = 'Pinned Station \u2022 ' + vData.display;
         pinBtn.textContent = 'Pinned \u00d7';
         pinBtn.classList.add('pinned');
         pinBtn.title = 'Click to unpin';
       }} else {{
-        kickerEl.textContent = (stKey === DATA.default_station && !gd._hasHovered)
+        kickerEl.textContent = (stKey === vData.default_station && !gd._hasHovered)
           ? 'Largest Spread \u2022 Hover Any Station'
-          : 'Live Hover Breakdown';
+          : 'Live Hover Breakdown \u2022 ' + vData.display;
         pinBtn.textContent = 'Hover preview';
         pinBtn.classList.remove('pinned');
         pinBtn.title = 'Click a station on the map to pin';
       }}
 
-      const statOrder = DATA.stat_order;
+      const statOrder = vData.stat_order;
       let cardsHtml = '';
-      const activeMeta = DATA.stat_meta[activeStat];
+      const activeMeta = vData.stat_meta[activeStat];
       if (activeMeta) {{
         const stStat = st.stats[activeStat];
         const spreadTxt = (stStat && stStat.spread !== null && stStat.spread !== undefined)
@@ -2876,14 +3632,14 @@ def _write_interactive_comparison_map_html(
 
       let tbl = '<thead><tr><th>Model</th>';
       statOrder.forEach(function(sk) {{
-        const shortHdr = sk === 'central_freq' ? 'CF (%)' : DATA.stat_meta[sk].display;
+        const shortHdr = sk === 'central_freq' ? 'CF (%)' : vData.stat_meta[sk].display;
         tbl += '<th class="' + (sk === activeStat ? 'col-active' : '') + '">' + esc(shortHdr) + '</th>';
       }});
       tbl += '</tr></thead><tbody>';
 
       DATA.models.forEach(function(m) {{
         const actBest = stActive && stActive.best_keys && stActive.best_keys.indexOf(m.key) !== -1;
-        tbl += '<tr><td>' +
+        tbl += '<tr data-mkey="' + esc(m.key) + '"><td>' +
           '<svg width="11" height="11" viewBox="0 0 12 12" style="vertical-align:middle;margin-right:5px">' +
             markerShapeSvg(m.symbol, m.color, 6, 6, 4.5) +
           '</svg>' + esc(m.short) +
@@ -2905,18 +3661,335 @@ def _write_interactive_comparison_map_html(
       }});
       tbl += '</tbody>';
       tableEl.innerHTML = tbl;
+      bindModelFocusHover();
+      renderTimeSeries(st);
     }}
+
+    function setFocusedModel(mKey) {{
+      const svgEl = cardsEl.querySelector('.cv-svg');
+      const dots = cardsEl.querySelectorAll('.cv-dot');
+      const rows = tableEl.querySelectorAll('tbody tr[data-mkey]');
+      if (!mKey) {{
+        if (svgEl) svgEl.classList.remove('has-focus');
+        dots.forEach(function(d) {{ d.classList.remove('is-focus'); }});
+        rows.forEach(function(r) {{ r.classList.remove('is-focus'); }});
+        return;
+      }}
+      if (svgEl && dots.length) svgEl.classList.add('has-focus');
+      dots.forEach(function(d) {{
+        const match = d.getAttribute('data-mkey') === mKey;
+        d.classList.toggle('is-focus', match);
+        if (match && d.parentNode) {{
+          d.parentNode.appendChild(d);
+        }}
+      }});
+      rows.forEach(function(r) {{
+        r.classList.toggle('is-focus', r.getAttribute('data-mkey') === mKey);
+      }});
+    }}
+
+    function bindModelFocusHover() {{
+      tableEl.querySelectorAll('tbody tr[data-mkey]').forEach(function(row) {{
+        const mk = row.getAttribute('data-mkey');
+        row.addEventListener('mouseenter', function() {{ setFocusedModel(mk); }});
+        row.addEventListener('mouseleave', function() {{ setFocusedModel(null); }});
+      }});
+      cardsEl.querySelectorAll('.cv-dot[data-mkey]').forEach(function(dot) {{
+        const mk = dot.getAttribute('data-mkey');
+        dot.addEventListener('mouseenter', function() {{ setFocusedModel(mk); }});
+        dot.addEventListener('mouseleave', function() {{ setFocusedModel(null); }});
+      }});
+    }}
+
+    function computeErrorSeries(modelArr, obsArr, isAngle) {{
+      const out = new Array(obsArr.length);
+      for (let i = 0; i < obsArr.length; i++) {{
+        const mv = modelArr[i];
+        const ov = obsArr[i];
+        if (mv === null || mv === undefined || ov === null || ov === undefined || isNaN(mv) || isNaN(ov)) {{
+          out[i] = null;
+        }} else {{
+          let diff = Number(mv) - Number(ov);
+          if (isAngle) {{
+            diff = ((diff + 180) % 360 + 360) % 360 - 180;
+          }}
+          out[i] = Number(diff.toFixed(3));
+        }}
+      }}
+      return out;
+    }}
+
+    function renderTimeSeries(st) {{
+      if (!tsCardEl) return;
+      const vData = curVar();
+      if (!vData.has_any_timeseries) {{
+        tsCardEl.style.display = 'none';
+        return;
+      }}
+      tsCardEl.style.display = '';
+
+      const tsMeta = vData.ts_meta || {{}};
+      if (activeTsMode === 'error') {{
+        tsCardTitleEl.textContent = 'Model Error';
+        tsObsChipEl.style.display = 'none';
+      }} else {{
+        tsCardTitleEl.textContent = tsMeta.series_label || 'Time Series';
+        tsObsChipEl.style.display = '';
+      }}
+
+      if (st && st.ts_href) {{
+        tsFullLinkEl.href = st.ts_href;
+        tsFullLinkEl.style.display = '';
+      }} else {{
+        tsFullLinkEl.style.display = 'none';
+      }}
+
+      if (tsCollapsed) {{
+        tsCardEl.classList.add('collapsed');
+        tsCardBodyEl.style.display = 'none';
+        tsCollapseBtnEl.innerHTML = '&#9656;';
+        return;
+      }}
+      tsCardEl.classList.remove('collapsed');
+      tsCardBodyEl.style.display = '';
+      tsCollapseBtnEl.innerHTML = '&#9662;';
+
+      const ts = st && st.ts;
+      if (!ts || !ts.t || !ts.t.length || typeof Plotly === 'undefined') {{
+        tsPlotEl.style.display = 'none';
+        tsEmptyEl.style.display = 'flex';
+        return;
+      }}
+      tsEmptyEl.style.display = 'none';
+      tsPlotEl.style.display = 'block';
+
+      const traces = [];
+      const tArr = ts.t;
+      const t0 = tArr[0];
+      const t1 = tArr[tArr.length - 1];
+      const unitTxt = tsMeta.unit ? ' ' + tsMeta.unit : '';
+
+      if (activeTsMode === 'series') {{
+        traces.push({{
+          x: tArr,
+          y: ts.obs,
+          type: 'scatter',
+          mode: 'lines',
+          name: 'Obs',
+          line: {{ color: '{_TEXT_PRIMARY}', width: 1.7 }},
+          hovertemplate: '<b>Obs:</b> %{{y:.2f}}' + unitTxt + '<extra></extra>'
+        }});
+        DATA.models.forEach(function(m) {{
+          const mArr = ts.models && ts.models[m.key];
+          if (mArr && mArr.length) {{
+            traces.push({{
+              x: tArr,
+              y: mArr,
+              type: 'scatter',
+              mode: 'lines',
+              name: m.short,
+              line: {{ color: m.color, width: 1.35 }},
+              opacity: 0.9,
+              hovertemplate: '<b>' + esc(m.short) + ':</b> %{{y:.2f}}' + unitTxt + '<extra></extra>'
+            }});
+          }}
+        }});
+      }} else {{
+        const x1Val = Number(tsMeta.x1 || 0);
+        if (x1Val > 0 && t0 && t1) {{
+          traces.push({{
+            x: [t0, t1, t1, t0],
+            y: [x1Val, x1Val, -x1Val, -x1Val],
+            type: 'scatter',
+            mode: 'lines',
+            fill: 'toself',
+            fillcolor: 'rgba(16, 185, 129, 0.09)',
+            line: {{ width: 0, color: 'rgba(0,0,0,0)' }},
+            hoverinfo: 'skip',
+            showlegend: false
+          }});
+          traces.push({{
+            x: [t0, t1, null, t0, t1],
+            y: [x1Val, x1Val, null, -x1Val, -x1Val],
+            type: 'scatter',
+            mode: 'lines',
+            line: {{ color: 'rgba(220, 38, 38, 0.55)', width: 1, dash: 'dot' }},
+            hoverinfo: 'skip',
+            showlegend: false
+          }});
+        }}
+        if (t0 && t1) {{
+          traces.push({{
+            x: [t0, t1],
+            y: [0, 0],
+            type: 'scatter',
+            mode: 'lines',
+            line: {{ color: '#94a3b8', width: 1, dash: 'dash' }},
+            hoverinfo: 'skip',
+            showlegend: false
+          }});
+        }}
+        DATA.models.forEach(function(m) {{
+          const mArr = ts.models && ts.models[m.key];
+          if (mArr && mArr.length) {{
+            const errArr = computeErrorSeries(mArr, ts.obs, !!tsMeta.is_angle);
+            traces.push({{
+              x: tArr,
+              y: errArr,
+              type: 'scatter',
+              mode: 'lines',
+              name: m.short,
+              line: {{ color: m.color, width: 1.35 }},
+              opacity: 0.9,
+              hovertemplate: '<b>' + esc(m.short) + ':</b> %{{y:+.2f}}' + unitTxt + '<extra></extra>'
+            }});
+          }}
+        }});
+      }}
+
+      const yAxisTitle = activeTsMode === 'error'
+        ? (tsMeta.err_y_label || (tsMeta.unit ? 'Error (' + tsMeta.unit + ')' : 'Error'))
+        : (tsMeta.y_label || (tsMeta.unit ? 'Value (' + tsMeta.unit + ')' : 'Value'));
+
+      const tsLayout = {{
+        autosize: true,
+        height: 210,
+        margin: {{ l: 56, r: 18, t: 8, b: 46 }},
+        paper_bgcolor: '#ffffff',
+        plot_bgcolor: '#ffffff',
+        showlegend: false,
+        font: {{ family: '{_PLOT_FONT}', size: 10, color: '{_TEXT_SECONDARY}' }},
+        hovermode: 'x unified',
+        hoverlabel: {{
+          bgcolor: 'rgba(255, 255, 255, 0.96)',
+          bordercolor: '{_PANEL_BORDER}',
+          font: {{ family: '{_PLOT_FONT}', size: 11, color: '{_TEXT_PRIMARY}' }}
+        }},
+        xaxis: {{
+          title: {{
+            text: 'Time (UTC)',
+            font: {{ family: '{_PLOT_FONT}', size: 10.5, color: '{_TEXT_SECONDARY}' }},
+            standoff: 6
+          }},
+          automargin: true,
+          nticks: 5,
+          tickformat: '%H:%M<br>%m/%d',
+          showgrid: false,
+          showline: true,
+          linecolor: '#cbd5e1',
+          linewidth: 1,
+          ticks: 'outside',
+          ticklen: 3,
+          tickcolor: '#cbd5e1',
+          tickfont: {{ family: '{_PLOT_FONT}', size: 9.5, color: '{_TEXT_SECONDARY}' }},
+          hoverformat: '%b %d, %Y %H:%M UTC'
+        }},
+        yaxis: {{
+          title: {{
+            text: yAxisTitle,
+            font: {{ family: '{_PLOT_FONT}', size: 10.5, color: '{_TEXT_SECONDARY}' }},
+            standoff: 6
+          }},
+          automargin: true,
+          nticks: 5,
+          showgrid: true,
+          gridcolor: '#eef2f7',
+          showline: true,
+          linecolor: '#cbd5e1',
+          linewidth: 1,
+          ticks: 'outside',
+          ticklen: 3,
+          tickcolor: '#cbd5e1',
+          zeroline: false,
+          tickfont: {{ family: '{_PLOT_FONT}', size: 9.5, color: '{_TEXT_SECONDARY}' }}
+        }}
+      }};
+
+      Plotly.react(tsPlotEl, traces, tsLayout, {{
+        displayModeBar: false,
+        responsive: true
+      }});
+    }}
+
+    varSelectEl.addEventListener('change', function() {{
+      const nextVar = varSelectEl.value;
+      if (!nextVar || nextVar === activeVar || !DATA.variables[nextVar]) return;
+      const prevVData = curVar();
+      const nextVData = DATA.variables[nextVar];
+      const prevPinnedObj = (pinnedStation && prevVData.stations[pinnedStation])
+        ? prevVData.stations[pinnedStation]
+        : null;
+
+      activeVar = nextVar;
+      if (nextVData.stat_order.indexOf(activeStat) === -1) {{
+        activeStat = nextVData.initial_stat;
+      }}
+
+      if (pinnedStation) {{
+        if (nextVData.stations[pinnedStation]) {{
+          currentStation = pinnedStation;
+        }} else if (prevPinnedObj) {{
+          const matchKey = nextVData.station_order.find(function(k) {{
+            return nextVData.stations[k].id === prevPinnedObj.id;
+          }});
+          if (matchKey) {{
+            pinnedStation = matchKey;
+            currentStation = matchKey;
+          }} else {{
+            pinnedStation = null;
+            currentStation = nextVData.default_station;
+            if (gd) gd._hasHovered = false;
+          }}
+        }} else {{
+          pinnedStation = null;
+          currentStation = nextVData.default_station;
+          if (gd) gd._hasHovered = false;
+        }}
+      }} else {{
+        currentStation = nextVData.default_station;
+        if (gd) gd._hasHovered = false;
+      }}
+
+      populateSelector();
+      applyMapView(true);
+    }});
 
     modeSegBar.querySelectorAll('.seg-btn').forEach(function(btn) {{
       btn.addEventListener('click', function() {{
         const nextMode = btn.dataset.mode;
         if (nextMode && nextMode !== activeMode) {{
           activeMode = nextMode;
-          applyMapView();
+          applyMapView(false);
         }}
       }});
     }});
 
+    if (tsModeBarEl) {{
+      tsModeBarEl.querySelectorAll('.ts-seg-btn').forEach(function(btn) {{
+        btn.addEventListener('click', function() {{
+          const nextTsMode = btn.dataset.tsmode;
+          if (nextTsMode && nextTsMode !== activeTsMode) {{
+            activeTsMode = nextTsMode;
+            tsModeBarEl.querySelectorAll('.ts-seg-btn').forEach(function(b) {{
+              b.classList.toggle('active', b.dataset.tsmode === activeTsMode);
+            }});
+            if (tsCollapsed) {{
+              tsCollapsed = false;
+            }}
+            renderTimeSeries(curVar().stations[pinnedStation || currentStation]);
+          }}
+        }});
+      }});
+    }}
+
+    if (tsCollapseBtnEl) {{
+      tsCollapseBtnEl.addEventListener('click', function() {{
+        tsCollapsed = !tsCollapsed;
+        renderTimeSeries(curVar().stations[pinnedStation || currentStation]);
+      }});
+    }}
+
+    populateVarDropdown();
     renderToolbar();
     renderFooter();
     populateSelector();
@@ -2949,9 +4022,14 @@ def _write_interactive_comparison_map_html(
         if (pinnedStation || !ev || !ev.points || !ev.points.length) return;
         const cd = ev.points[0].customdata;
         const stKey = Array.isArray(cd) ? cd[0] : cd;
-        if (stKey && DATA.stations[stKey]) {{
+        const vData = curVar();
+        if (stKey && vData.stations[stKey] && (stKey !== currentStation || !gd._hasHovered)) {{
           gd._hasHovered = true;
-          renderStation(stKey);
+          if (hoverRafId) window.cancelAnimationFrame(hoverRafId);
+          hoverRafId = window.requestAnimationFrame(function() {{
+            hoverRafId = null;
+            if (!pinnedStation) renderStation(stKey);
+          }});
         }}
       }});
 
@@ -2959,7 +4037,8 @@ def _write_interactive_comparison_map_html(
         if (!ev || !ev.points || !ev.points.length) return;
         const cd = ev.points[0].customdata;
         const stKey = Array.isArray(cd) ? cd[0] : cd;
-        if (stKey && DATA.stations[stKey]) {{
+        const vData = curVar();
+        if (stKey && vData.stations[stKey]) {{
           gd._hasHovered = true;
           pinnedStation = (pinnedStation === stKey) ? null : stKey;
           renderStation(stKey);
@@ -2969,8 +4048,11 @@ def _write_interactive_comparison_map_html(
     }}
 
     function resizeMapToContainer() {{
-      if (gd && typeof Plotly !== 'undefined' && Plotly.Plots && Plotly.Plots.resize) {{
-        Plotly.Plots.resize(gd);
+      if (typeof Plotly !== 'undefined' && Plotly.Plots && Plotly.Plots.resize) {{
+        if (gd) Plotly.Plots.resize(gd);
+        if (tsPlotEl && tsPlotEl.style.display !== 'none' && tsPlotEl.data) {{
+          Plotly.Plots.resize(tsPlotEl);
+        }}
       }}
     }}
     window.requestAnimationFrame(resizeMapToContainer);
@@ -2994,97 +4076,31 @@ def _write_interactive_comparison_map_html(
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
-def _build_and_write_comparison_map(
-    var_data,
+def _build_and_write_master_comparison_map(
+    var_bundles,
     models,
     stats_to_plot,
-    var_name,
-    base_var,
-    display_var,
     cast_title,
     cast_file,
-    file_var,
+    cast_raw,
     comp_prefix,
     start_str,
     end_str,
-    x1,
+    datum,
     maps_dir,
     logger,
+    pair_dir=None,
+    ts_dir=None,
 ):
-    """Build Option 2 comparison map (Best Model & Model Spread views) + Cleveland inspector."""
-    has_coords = (
-        '_lon' in var_data.columns
-        and '_lat' in var_data.columns
-        and not var_data['_lon'].dropna().empty
-        and not var_data['_lat'].dropna().empty
-    )
-    if not has_coords:
+    """Build single Master Comparison Map with Variable switcher + Cleveland & TS inspector."""
+    if not var_bundles:
         return None
-
-    map_df = var_data[
-        var_data['_lon'].notna() & var_data['_lat'].notna()
-    ].reset_index(drop=True)
-    if map_df.empty:
-        return None
-
-    map_df['_label'] = _station_x_labels(map_df, base_var)
-    unit_str = _extract_stat_unit(var_name, base_var, logger)
-
-    mean_lon = float(map_df['_lon'].mean())
-    mean_lat = float(map_df['_lat'].mean())
-    lon_diff = float(map_df['_lon'].max() - map_df['_lon'].min())
-    lat_diff = float(map_df['_lat'].max() - map_df['_lat'].min())
-    if lat_diff == 0 and lon_diff == 0:
-        zoom_level = 10.0
-    else:
-        zoom_lon = math.log2(360 / lon_diff) if lon_diff > 0 else 15.0
-        zoom_lat = math.log2(180 / lat_diff) if lat_diff > 0 else 15.0
-        zoom_level = min(zoom_lon, zoom_lat) - 0.25
-
-    stations_payload = {}
-    station_order = []
-    depth_cols = [
-        f"obs_water_depth_{m['key']}"
-        for m in models
-        if f"obs_water_depth_{m['key']}" in map_df.columns
-    ]
-
-    for row_idx, row_s in map_df.iterrows():
-        st_key = str(row_s['_label'])
-        if st_key in stations_payload:
-            st_key = f'{st_key} ({row_idx + 1})'
-        station_order.append(st_key)
-
-        obs_depth = None
-        if base_var in ('cu', 'cu_dir') and depth_cols:
-            for dc in depth_cols:
-                d_raw = row_s.get(dc)
-                if pd.notna(d_raw) and str(d_raw).strip() not in ('', 'nan', 'None'):
-                    obs_depth = str(d_raw).strip()
-                    break
-
-        stations_payload[st_key] = {
-            'id': str(row_s['ID']),
-            'label': str(row_s['_label']),
-            'lon': round(float(row_s['_lon']), 5),
-            'lat': round(float(row_s['_lat']), 5),
-            'depth': obs_depth,
-            'stats': {},
-        }
-
-    # Order map stats with RMSE and Central Frequency first, then Bias
-    preferred_order = ['rmse', 'central_freq', 'bias']
-    ordered_stats = [
-        (k, stats_to_plot[k]) for k in preferred_order if k in stats_to_plot
-    ] + [
-        (k, v) for k, v in stats_to_plot.items() if k not in preferred_order
-    ]
 
     fig_map = go.Figure()
     view_traces = {}
     view_titles = {}
-    stat_meta = {}
-    valid_stat_order = []
+    variables_payload = {}
+    valid_var_order = []
     map_trace_idx = 0
 
     if len(models) == 2:
@@ -3094,308 +4110,416 @@ def _build_and_write_comparison_map(
     else:
         map_models_hdr = 'Multi-Model Comparison Map'
 
-    for stat_key, stat_display in ordered_stats:
-        stat_cols_present = [
-            f"{stat_key}_{m['key']}"
-            for m in models
-            if f"{stat_key}_{m['key']}" in map_df.columns
-        ]
-        if len(stat_cols_present) < 2:
-            continue
-        valid_per_row = (
-            map_df[stat_cols_present]
-            .apply(pd.to_numeric, errors='coerce')
-            .notna()
-            .sum(axis=1)
+    preferred_order = ['rmse', 'central_freq', 'bias']
+    ordered_stats = [
+        (k, stats_to_plot[k]) for k in preferred_order if k in stats_to_plot
+    ] + [
+        (k, v) for k, v in stats_to_plot.items() if k not in preferred_order
+    ]
+    datum_clean = str(datum).strip() if datum else ''
+
+    for bundle in var_bundles:
+        var_key = bundle['var_key']
+        base_var = bundle['base_var']
+        var_display = _MAP_VAR_LABELS.get(var_key, bundle['display_var'])
+        x1 = bundle['x1']
+        var_data = bundle['var_data']
+
+        has_coords = (
+            '_lon' in var_data.columns
+            and '_lat' in var_data.columns
+            and not var_data['_lon'].dropna().empty
+            and not var_data['_lat'].dropna().empty
         )
-        if (valid_per_row >= 2).sum() == 0:
+        if not has_coords:
             continue
 
-        per_row_summary = []
-        all_stat_vals = []
-        for _, row_s in map_df.iterrows():
-            summary = _compute_station_stat_summary(row_s, models, stat_key, x1)
-            per_row_summary.append(summary)
-            for v in summary['values'].values():
-                if v is not None:
-                    all_stat_vals.append(v)
-
-        if not all_stat_vals:
+        map_df = var_data[
+            var_data['_lon'].notna() & var_data['_lat'].notna()
+        ].reset_index(drop=True)
+        if map_df.empty:
             continue
 
-        valid_stat_order.append(stat_key)
-        is_initial_stat = len(valid_stat_order) == 1
-        spread_list = [s['spread'] for s in per_row_summary]
-        all_sizes = _scale_spread_marker_sizes(spread_list)
+        map_df['_label'] = _station_x_labels(map_df, base_var)
+        unit_str = _extract_stat_unit(var_key, base_var, logger)
 
-        if stat_key == 'rmse':
-            stat_meta[stat_key] = {
-                'display': stat_display,
-                'unit': unit_str,
-                'range': [0.0, _ymax_for_rmse(all_stat_vals, x1)],
-                'thresholds': [x1] if x1 > 0 else [],
-                'pass_range': [0.0, x1] if x1 > 0 else None,
-            }
-            cb_title = f'RMSE Spread ({unit_str})' if unit_str else 'RMSE Spread'
-        elif stat_key == 'central_freq':
-            stat_meta[stat_key] = {
-                'display': stat_display,
-                'unit': '%',
-                'range': [_cf_xmin(all_stat_vals), 101.5],
-                'thresholds': [90.0],
-                'pass_range': [90.0, 100.0],
-            }
-            cb_title = 'CF Spread (%)'
-        else:  # bias
-            max_abs = max(abs(v) for v in all_stat_vals)
-            if x1 > 0:
-                max_abs = max(max_abs, x1 * 1.6)
-            bound = max_abs * 1.15 if max_abs > 0 else 0.5
-            stat_meta[stat_key] = {
-                'display': stat_display,
-                'unit': unit_str,
-                'range': [-bound, bound],
-                'thresholds': [-x1, x1] if x1 > 0 else [],
-                'pass_range': [-x1, x1] if x1 > 0 else None,
-            }
-            cb_title = f'Bias Spread ({unit_str})' if unit_str else 'Bias Spread'
-
-        model_color_by_key = {m['key']: m['color'] for m in models}
-        pos_sp_all = sorted(
-            float(s['spread'])
-            for s in per_row_summary
-            if s['spread'] is not None and float(s['spread']) > 0
-        )
-        if pos_sp_all:
-            p95_all = min(
-                len(pos_sp_all) - 1,
-                max(0, int(math.ceil(0.95 * len(pos_sp_all))) - 1),
-            )
-            cmax_stat = pos_sp_all[p95_all]
+        mean_lon = float(map_df['_lon'].mean())
+        mean_lat = float(map_df['_lat'].mean())
+        lon_diff = float(map_df['_lon'].max() - map_df['_lon'].min())
+        lat_diff = float(map_df['_lat'].max() - map_df['_lat'].min())
+        if lat_diff == 0 and lon_diff == 0:
+            zoom_level = 10.0
         else:
-            cmax_stat = 1.0
+            zoom_lon = math.log2(360 / lon_diff) if lon_diff > 0 else 15.0
+            zoom_lat = math.log2(180 / lat_diff) if lat_diff > 0 else 15.0
+            zoom_level = min(zoom_lon, zoom_lat) - 0.4
 
-        # Store inspector payload & build shared hover cards for all valid rows
-        hover_cards = {}
-        valid_row_indices = []
-        for row_idx, st_key in enumerate(station_order):
-            st_sum = dict(per_row_summary[row_idx])
-            st_sum['marker_size'] = all_sizes[row_idx]
-            bkeys = st_sum.get('best_keys') or []
-            st_sum['best_color'] = (
-                model_color_by_key.get(bkeys[0], _TIE_COLOR)
-                if len(bkeys) == 1
-                else _TIE_COLOR
-            )
-            st_sum['spread_color'] = _interpolate_colorscale(
-                st_sum.get('spread'), 0.0, cmax_stat, _SPREAD_COLORSCALE
-            )
-            stations_payload[st_key]['stats'][stat_key] = st_sum
+        stations_payload = {}
+        station_order = []
+        depth_cols = [
+            f"obs_water_depth_{m['key']}"
+            for m in models
+            if f"obs_water_depth_{m['key']}" in map_df.columns
+        ]
 
-            valid_vals = [v for v in st_sum['values'].values() if v is not None]
-            if len(valid_vals) < 2:
+        for row_idx, row_s in map_df.iterrows():
+            st_key = str(row_s['_label'])
+            if st_key in stations_payload:
+                st_key = f'{st_key} ({row_idx + 1})'
+            station_order.append(st_key)
+
+            obs_depth = None
+            if base_var in ('cu', 'cu_dir') and depth_cols:
+                for dc in depth_cols:
+                    d_raw = row_s.get(dc)
+                    if pd.notna(d_raw) and str(d_raw).strip() not in ('', 'nan', 'None'):
+                        obs_depth = str(d_raw).strip()
+                        break
+
+            stations_payload[st_key] = {
+                'id': str(row_s['ID']),
+                'label': str(row_s['_label']),
+                'lon': round(float(row_s['_lon']), 5),
+                'lat': round(float(row_s['_lat']), 5),
+                'depth': obs_depth,
+                'stats': {},
+                'ts': None,
+                'ts_href': None,
+            }
+
+        stat_meta = {}
+        valid_stat_order = []
+        model_color_by_key = {m['key']: m['color'] for m in models}
+
+        for stat_key, stat_display in ordered_stats:
+            stat_cols_present = [
+                f"{stat_key}_{m['key']}"
+                for m in models
+                if f"{stat_key}_{m['key']}" in map_df.columns
+            ]
+            if len(stat_cols_present) < 2:
                 continue
-            valid_row_indices.append(row_idx)
+            valid_per_row = (
+                map_df[stat_cols_present]
+                .apply(pd.to_numeric, errors='coerce')
+                .notna()
+                .sum(axis=1)
+            )
+            if (valid_per_row >= 2).sum() == 0:
+                continue
 
-            row_s = map_df.loc[row_idx]
-            lines = [f"<b>Station:</b> {row_s['_label']}"]
-            if st_sum['best_models']:
-                best_lbl = (
-                    f"Tie ({', '.join(st_sum['best_models'])})"
-                    if len(st_sum['best_models']) > 1
-                    else st_sum['best_models'][0]
+            per_row_summary = []
+            all_stat_vals = []
+            for _, row_s in map_df.iterrows():
+                summary = _compute_station_stat_summary(row_s, models, stat_key, x1)
+                per_row_summary.append(summary)
+                for v in summary['values'].values():
+                    if v is not None:
+                        all_stat_vals.append(v)
+
+            if not all_stat_vals:
+                continue
+
+            pos_sp_all = sorted(
+                float(s['spread'])
+                for s in per_row_summary
+                if s['spread'] is not None and float(s['spread']) > 0
+            )
+            if pos_sp_all:
+                p95_all = min(
+                    len(pos_sp_all) - 1,
+                    max(0, int(math.ceil(0.95 * len(pos_sp_all))) - 1),
                 )
-                lines.append(f'<b>Best Model:</b> {best_lbl}')
-            if st_sum['spread'] is not None and st_sum['min_val'] is not None:
-                sp_txt = _format_stat_value(st_sum['spread'], stat_key, unit_str)
-                lo_txt = _format_stat_value(st_sum['min_val'], stat_key, unit_str)
-                hi_txt = _format_stat_value(st_sum['max_val'], stat_key, unit_str)
-                lines.append(
-                    f'<b>Model Spread:</b> {sp_txt} ({lo_txt} – {hi_txt})'
+                cmax_stat = pos_sp_all[p95_all]
+            else:
+                cmax_stat = 1.0
+
+            spread_list = [s['spread'] for s in per_row_summary]
+            all_sizes = _scale_spread_marker_sizes(spread_list)
+
+            valid_row_indices = []
+            for row_idx, st_key in enumerate(station_order):
+                st_sum = dict(per_row_summary[row_idx])
+                st_sum['marker_size'] = all_sizes[row_idx]
+                bkeys = st_sum.get('best_keys') or []
+                st_sum['best_color'] = (
+                    model_color_by_key.get(bkeys[0], _TIE_COLOR)
+                    if len(bkeys) == 1
+                    else _TIE_COLOR
                 )
-            lines.append('<span style="color:#94a3b8">────────────</span>')
-            for m in models:
-                v_m = st_sum['values'].get(m['key'])
-                pf_m = st_sum['passed'].get(m['key'])
-                if v_m is None:
-                    lines.append(f"<b>{m['label']}:</b> N/A")
-                else:
-                    tag = 'Pass' if pf_m else 'Fail'
-                    val_txt = _format_stat_value(v_m, stat_key, unit_str)
-                    lines.append(f"<b>{m['label']}:</b> {val_txt} ({tag})")
-            hover_html = '<br>'.join(lines)
-            st_sum['hover_html'] = hover_html
-            hover_cards[row_idx] = [st_key, hover_html]
+                st_sum['spread_color'] = _interpolate_colorscale(
+                    st_sum.get('spread'), 0.0, cmax_stat, _SPREAD_COLORSCALE
+                )
+                stations_payload[st_key]['stats'][stat_key] = st_sum
 
-        if not valid_row_indices:
-            valid_stat_order.pop()
-            stat_meta.pop(stat_key, None)
-            continue
+                valid_vals = [v for v in st_sum['values'].values() if v is not None]
+                if len(valid_vals) >= 2:
+                    valid_row_indices.append(row_idx)
 
-        # --- Option 2 Mode A: Best Model coloring (using exact _MODEL_COLORS) ---
-        best_view_key = f'{stat_key}__best_model'
-        view_traces[best_view_key] = []
-        view_titles[best_view_key] = (
-            f'<span style="font-size:17px;color:{_TEXT_PRIMARY}">'
-            f'<b>{map_models_hdr}</b></span><br>'
-            f'<span style="font-size:14px;color:{_TEXT_SECONDARY}">'
-            f'{display_var} ({cast_title}) — {stat_display} (Best Model)</span><br>'
-            f'<span style="font-size:12px;color:{_TEXT_MUTED}">'
-            f'{start_str} – {end_str} UTC</span>'
-        )
+            if not valid_row_indices:
+                continue
 
-        best_groups = [
-            (m['key'], m['label'], m['color']) for m in models
-        ] + [('__tie__', 'Tie', _TIE_COLOR)]
+            valid_stat_order.append(stat_key)
+            is_initial_view = (
+                len(valid_var_order) == 0 and len(valid_stat_order) == 1
+            )
 
-        for grp_key, grp_label, grp_color in best_groups:
-            grp_rows = []
-            for row_idx in valid_row_indices:
-                bkeys = per_row_summary[row_idx]['best_keys']
-                if grp_key == '__tie__':
-                    if len(bkeys) > 1:
+            if stat_key == 'rmse':
+                stat_meta[stat_key] = {
+                    'display': stat_display,
+                    'unit': unit_str,
+                    'range': [0.0, _ymax_for_rmse(all_stat_vals, x1)],
+                    'thresholds': [x1] if x1 > 0 else [],
+                    'pass_range': [0.0, x1] if x1 > 0 else None,
+                }
+                cb_title = f'RMSE Spread ({unit_str})' if unit_str else 'RMSE Spread'
+            elif stat_key == 'central_freq':
+                stat_meta[stat_key] = {
+                    'display': stat_display,
+                    'unit': '%',
+                    'range': [_cf_xmin(all_stat_vals), 101.5],
+                    'thresholds': [90.0],
+                    'pass_range': [90.0, 100.0],
+                }
+                cb_title = 'CF Spread (%)'
+            else:  # bias
+                max_abs = max(abs(v) for v in all_stat_vals)
+                if x1 > 0:
+                    max_abs = max(max_abs, x1 * 1.6)
+                bound = max_abs * 1.15 if max_abs > 0 else 0.5
+                stat_meta[stat_key] = {
+                    'display': stat_display,
+                    'unit': unit_str,
+                    'range': [-bound, bound],
+                    'thresholds': [-x1, x1] if x1 > 0 else [],
+                    'pass_range': [-x1, x1] if x1 > 0 else None,
+                }
+                cb_title = f'Bias Spread ({unit_str})' if unit_str else 'Bias Spread'
+
+            # --- Mode A: Best Model coloring (no map hover popup) ---
+            best_view_key = f'{var_key}__{stat_key}__best_model'
+            view_traces[best_view_key] = []
+            view_titles[best_view_key] = (
+                f'<span style="font-size:17px;color:{_TEXT_PRIMARY}">'
+                f'<b>{map_models_hdr}</b></span><br>'
+                f'<span style="font-size:14px;color:{_TEXT_SECONDARY}">'
+                f'{var_display} ({cast_title}) — {stat_display} (Best Model)</span><br>'
+                f'<span style="font-size:12px;color:{_TEXT_MUTED}">'
+                f'{start_str} – {end_str} UTC</span>'
+            )
+
+            best_groups = [
+                (m['key'], m['label'], m['color']) for m in models
+            ] + [('__tie__', 'Tie', _TIE_COLOR)]
+
+            for grp_key, grp_label, grp_color in best_groups:
+                grp_rows = []
+                for row_idx in valid_row_indices:
+                    bkeys = per_row_summary[row_idx]['best_keys']
+                    if grp_key == '__tie__':
+                        if len(bkeys) > 1:
+                            grp_rows.append(row_idx)
+                    elif len(bkeys) == 1 and bkeys[0] == grp_key:
                         grp_rows.append(row_idx)
-                elif len(bkeys) == 1 and bkeys[0] == grp_key:
-                    grp_rows.append(row_idx)
 
-            if not grp_rows:
-                continue
+                if not grp_rows:
+                    continue
 
-            g_lons = [float(map_df.loc[r, '_lon']) for r in grp_rows]
-            g_lats = [float(map_df.loc[r, '_lat']) for r in grp_rows]
-            g_sizes = [all_sizes[r] for r in grp_rows]
-            g_halos = [round(sz + 3.5, 2) for sz in g_sizes]
-            g_custom = [hover_cards[r] for r in grp_rows]
+                g_lons = [float(map_df.loc[r, '_lon']) for r in grp_rows]
+                g_lats = [float(map_df.loc[r, '_lat']) for r in grp_rows]
+                g_sizes = [all_sizes[r] for r in grp_rows]
+                g_halos = [round(sz + 3.5, 2) for sz in g_sizes]
+                g_custom = [[station_order[r]] for r in grp_rows]
 
-            # White halo trace beneath Best Model markers
+                fig_map.add_trace(
+                    go.Scattermap(
+                        lon=g_lons,
+                        lat=g_lats,
+                        mode='markers',
+                        showlegend=False,
+                        legendgroup=f'{best_view_key}_{grp_key}',
+                        hoverinfo='skip',
+                        visible=is_initial_view,
+                        marker=dict(size=g_halos, color='white', opacity=0.92),
+                    )
+                )
+                view_traces[best_view_key].append(map_trace_idx)
+                map_trace_idx += 1
+
+                fig_map.add_trace(
+                    go.Scattermap(
+                        lon=g_lons,
+                        lat=g_lats,
+                        mode='markers',
+                        customdata=g_custom,
+                        hoverinfo='none',
+                        name=grp_label,
+                        legendgroup=f'{best_view_key}_{grp_key}',
+                        visible=is_initial_view,
+                        marker=dict(size=g_sizes, color=grp_color, opacity=0.92),
+                    )
+                )
+                view_traces[best_view_key].append(map_trace_idx)
+                map_trace_idx += 1
+
+            # --- Mode B: Model Spread continuous coloring (no map hover popup) ---
+            spread_view_key = f'{var_key}__{stat_key}__spread'
+            view_traces[spread_view_key] = []
+            view_titles[spread_view_key] = (
+                f'<span style="font-size:17px;color:{_TEXT_PRIMARY}">'
+                f'<b>{map_models_hdr}</b></span><br>'
+                f'<span style="font-size:14px;color:{_TEXT_SECONDARY}">'
+                f'{var_display} ({cast_title}) — {stat_display} (Model Spread)</span><br>'
+                f'<span style="font-size:12px;color:{_TEXT_MUTED}">'
+                f'{start_str} – {end_str} UTC</span>'
+            )
+
+            sp_lons = [float(map_df.loc[r, '_lon']) for r in valid_row_indices]
+            sp_lats = [float(map_df.loc[r, '_lat']) for r in valid_row_indices]
+            sp_vals = [
+                float(per_row_summary[r]['spread'])
+                if per_row_summary[r]['spread'] is not None
+                else 0.0
+                for r in valid_row_indices
+            ]
+            sp_sizes = [all_sizes[r] for r in valid_row_indices]
+            sp_halos = [round(sz + 3.5, 2) for sz in sp_sizes]
+            sp_custom = [[station_order[r]] for r in valid_row_indices]
+
             fig_map.add_trace(
                 go.Scattermap(
-                    lon=g_lons,
-                    lat=g_lats,
+                    lon=sp_lons,
+                    lat=sp_lats,
                     mode='markers',
                     showlegend=False,
-                    legendgroup=f'{best_view_key}_{grp_key}',
                     hoverinfo='skip',
-                    visible=is_initial_stat,
-                    marker=dict(size=g_halos, color='white', opacity=0.92),
+                    visible=False,
+                    marker=dict(size=sp_halos, color='white', opacity=0.92),
                 )
             )
-            view_traces[best_view_key].append(map_trace_idx)
+            view_traces[spread_view_key].append(map_trace_idx)
             map_trace_idx += 1
 
-            # Best Model colored, spread-scaled station markers
             fig_map.add_trace(
                 go.Scattermap(
-                    lon=g_lons,
-                    lat=g_lats,
+                    lon=sp_lons,
+                    lat=sp_lats,
                     mode='markers',
-                    customdata=g_custom,
-                    hovertemplate='%{customdata[1]}<extra></extra>',
-                    name=grp_label,
-                    legendgroup=f'{best_view_key}_{grp_key}',
-                    visible=is_initial_stat,
-                    marker=dict(size=g_sizes, color=grp_color, opacity=0.92),
-                )
-            )
-            view_traces[best_view_key].append(map_trace_idx)
-            map_trace_idx += 1
-
-        # --- Option 2 Mode B: Model Spread continuous sequential coloring ---
-        spread_view_key = f'{stat_key}__spread'
-        view_traces[spread_view_key] = []
-        view_titles[spread_view_key] = (
-            f'<span style="font-size:17px;color:{_TEXT_PRIMARY}">'
-            f'<b>{map_models_hdr}</b></span><br>'
-            f'<span style="font-size:14px;color:{_TEXT_SECONDARY}">'
-            f'{display_var} ({cast_title}) — {stat_display} (Model Spread)</span><br>'
-            f'<span style="font-size:12px;color:{_TEXT_MUTED}">'
-            f'{start_str} – {end_str} UTC</span>'
-        )
-
-        sp_lons = [float(map_df.loc[r, '_lon']) for r in valid_row_indices]
-        sp_lats = [float(map_df.loc[r, '_lat']) for r in valid_row_indices]
-        sp_vals = [
-            float(per_row_summary[r]['spread'])
-            if per_row_summary[r]['spread'] is not None
-            else 0.0
-            for r in valid_row_indices
-        ]
-        sp_sizes = [all_sizes[r] for r in valid_row_indices]
-        sp_halos = [round(sz + 3.5, 2) for sz in sp_sizes]
-        sp_custom = [hover_cards[r] for r in valid_row_indices]
-
-        pos_sp = sorted(v for v in sp_vals if v > 0)
-        if pos_sp:
-            p95_i = min(len(pos_sp) - 1, max(0, int(math.ceil(0.95 * len(pos_sp))) - 1))
-            cmax_val = pos_sp[p95_i]
-        else:
-            cmax_val = 1.0
-
-        # White halo beneath spread markers
-        fig_map.add_trace(
-            go.Scattermap(
-                lon=sp_lons,
-                lat=sp_lats,
-                mode='markers',
-                showlegend=False,
-                hoverinfo='skip',
-                visible=False,
-                marker=dict(size=sp_halos, color='white', opacity=0.92),
-            )
-        )
-        view_traces[spread_view_key].append(map_trace_idx)
-        map_trace_idx += 1
-
-        # Spread-colored, spread-scaled station markers with colorbar
-        fig_map.add_trace(
-            go.Scattermap(
-                lon=sp_lons,
-                lat=sp_lats,
-                mode='markers',
-                customdata=sp_custom,
-                hovertemplate='%{customdata[1]}<extra></extra>',
-                name=cb_title,
-                showlegend=False,
-                visible=False,
-                marker=dict(
-                    size=sp_sizes,
-                    color=sp_vals,
-                    colorscale=_SPREAD_COLORSCALE,
-                    cmin=0.0,
-                    cmax=cmax_val,
-                    opacity=0.92,
-                    showscale=True,
-                    colorbar=dict(
-                        title=dict(
-                            text=f'<b>{cb_title}</b>',
-                            font=dict(
-                                size=11.5,
-                                color=_TEXT_PRIMARY,
+                    customdata=sp_custom,
+                    hoverinfo='none',
+                    name=cb_title,
+                    showlegend=False,
+                    visible=False,
+                    marker=dict(
+                        size=sp_sizes,
+                        color=sp_vals,
+                        colorscale=_SPREAD_COLORSCALE,
+                        cmin=0.0,
+                        cmax=cmax_stat,
+                        opacity=0.92,
+                        showscale=True,
+                        colorbar=dict(
+                            title=dict(
+                                text=f'<b>{cb_title}</b>',
+                                font=dict(
+                                    size=11.5,
+                                    color=_TEXT_PRIMARY,
+                                    family=_PLOT_FONT,
+                                ),
+                            ),
+                            thickness=14,
+                            len=0.68,
+                            y=0.5,
+                            x=1.01,
+                            outlinewidth=0,
+                            bgcolor='rgba(255, 255, 255, 0.88)',
+                            tickfont=dict(
+                                size=11,
+                                color=_TEXT_SECONDARY,
                                 family=_PLOT_FONT,
                             ),
                         ),
-                        thickness=14,
-                        len=0.68,
-                        y=0.5,
-                        x=1.01,
-                        outlinewidth=0,
-                        bgcolor='rgba(255, 255, 255, 0.88)',
-                        tickfont=dict(
-                            size=11,
-                            color=_TEXT_SECONDARY,
-                            family=_PLOT_FONT,
-                        ),
                     ),
-                ),
+                )
             )
-        )
-        view_traces[spread_view_key].append(map_trace_idx)
-        map_trace_idx += 1
+            view_traces[spread_view_key].append(map_trace_idx)
+            map_trace_idx += 1
 
-    if map_trace_idx == 0 or not valid_stat_order:
+        if not valid_stat_order:
+            continue
+
+        ts_by_station, has_any_timeseries = _load_map_station_timeseries(
+            map_df,
+            station_order,
+            models,
+            base_var,
+            unit_str,
+            cast_raw or cast_file,
+            cast_file,
+            comp_prefix,
+            pair_dir,
+            ts_dir,
+        )
+        for st_key, ts_bundle in ts_by_station.items():
+            if st_key in stations_payload:
+                stations_payload[st_key]['ts'] = ts_bundle['ts']
+                stations_payload[st_key]['ts_href'] = ts_bundle['ts_href']
+
+        first_stat = valid_stat_order[0]
+        default_station = station_order[0]
+        best_spread = -1.0
+        for st_key in station_order:
+            st_s = stations_payload[st_key]['stats'].get(first_stat)
+            sp_val = st_s.get('spread') if st_s else None
+            if sp_val is not None and sp_val > best_spread:
+                best_spread = sp_val
+                default_station = st_key
+
+        if base_var == 'wl':
+            y_label_ts = (
+                f'meters ({datum_clean})' if datum_clean else 'meters'
+            )
+        else:
+            y_label_ts = (
+                {
+                    'temp': 'Water Temp',
+                    'salt': 'Salinity',
+                    'cu': 'Current Speed',
+                    'cu_dir': 'Direction',
+                }.get(base_var, var_display)
+                + (f' ({unit_str})' if unit_str else '')
+            )
+
+        valid_var_order.append(var_key)
+        variables_payload[var_key] = {
+            'display': var_display,
+            'stat_meta': stat_meta,
+            'stat_order': valid_stat_order,
+            'initial_stat': first_stat,
+            'stations': stations_payload,
+            'station_order': station_order,
+            'default_station': default_station,
+            'map_center': {'lat': mean_lat, 'lon': mean_lon},
+            'map_zoom': zoom_level,
+            'has_any_timeseries': has_any_timeseries,
+            'ts_meta': {
+                'unit': unit_str,
+                'x1': float(x1) if x1 and x1 > 0 else 0.0,
+                'is_angle': base_var == 'cu_dir',
+                'series_label': (
+                    'Water Level Series'
+                    if var_key in ('water_level_hw', 'water_level_lw')
+                    else 'Time Series'
+                ),
+                'y_label': y_label_ts,
+                'err_y_label': f'Error ({unit_str})' if unit_str else 'Error',
+            },
+        }
+
+    if map_trace_idx == 0 or not valid_var_order:
         return None
 
-    # Dedicated top-layer selection bullseye traces (hidden until a station is selected)
+    # Dedicated top-layer selection bullseye traces (no map hover tooltip)
     selection_traces = []
     for sel_color, sel_opacity in (
         ('rgba(15, 23, 42, 0.20)', 1.0),
@@ -3422,7 +4546,7 @@ def _build_and_write_comparison_map(
             lat=[],
             mode='markers',
             customdata=[],
-            hovertemplate='%{customdata[1]}<extra></extra>',
+            hoverinfo='none',
             showlegend=False,
             visible=False,
             marker=dict(size=[], color=_TIE_COLOR, opacity=1.0),
@@ -3431,9 +4555,11 @@ def _build_and_write_comparison_map(
     selection_traces.append(map_trace_idx)
     map_trace_idx += 1
 
-    first_valid_stat_key = valid_stat_order[0]
+    initial_var = valid_var_order[0]
+    init_vdata = variables_payload[initial_var]
+    initial_stat = init_vdata['initial_stat']
     initial_mode = 'best_model'
-    initial_title = view_titles[f'{first_valid_stat_key}__{initial_mode}']
+    initial_title = view_titles[f'{initial_var}__{initial_stat}__{initial_mode}']
 
     fig_map.update_layout(
         title=dict(
@@ -3448,15 +4574,10 @@ def _build_and_write_comparison_map(
         ),
         font=dict(family=_PLOT_FONT, color=_TEXT_SECONDARY),
         paper_bgcolor='white',
-        hoverlabel=dict(
-            bgcolor='white',
-            bordercolor=_PANEL_BORDER,
-            font=dict(family=_PLOT_FONT, size=12.5, color=_TEXT_PRIMARY),
-        ),
         map_style='carto-positron',
         map=dict(
-            center=dict(lat=mean_lat, lon=mean_lon),
-            zoom=zoom_level,
+            center=init_vdata['map_center'],
+            zoom=init_vdata['map_zoom'],
         ),
         showlegend=True,
         legend=dict(
@@ -3478,18 +4599,8 @@ def _build_and_write_comparison_map(
         ),
         autosize=True,
         margin=dict(t=150 if len(models) >= 3 else 136, b=10, l=6, r=8),
-        height=600,
+        height=655,
     )
-
-    # Pick station with largest initial-stat spread as initial inspector showcase
-    default_station = station_order[0]
-    best_spread = -1.0
-    for st_key in station_order:
-        st_s = stations_payload[st_key]['stats'].get(first_valid_stat_key)
-        sp_val = st_s.get('spread') if st_s else None
-        if sp_val is not None and sp_val > best_spread:
-            best_spread = sp_val
-            default_station = st_key
 
     payload = {
         'models': [
@@ -3502,28 +4613,25 @@ def _build_and_write_comparison_map(
             }
             for m in models
         ],
-        'stat_meta': stat_meta,
-        'stat_order': valid_stat_order,
-        'stations': stations_payload,
-        'station_order': station_order,
+        'var_order': valid_var_order,
+        'variables': variables_payload,
         'view_traces': view_traces,
         'view_titles': view_titles,
         'selection_traces': selection_traces,
         'total_traces': len(fig_map.data),
-        'initial_stat': first_valid_stat_key,
+        'initial_var': initial_var,
         'initial_mode': initial_mode,
-        'default_station': default_station,
     }
 
     out_file_map = os.path.join(
         maps_dir,
-        f'{comp_prefix}_{file_var}_{cast_file}_all_stats_map.html',
+        f'{comp_prefix}_{cast_file}_master_map.html',
     )
-    page_title = f'{map_models_hdr} — {display_var} ({cast_title})'
+    page_title = f'{map_models_hdr} ({cast_title})'
     _write_interactive_comparison_map_html(
         fig_map, out_file_map, payload, page_title
     )
-    logger.info('Wrote interactive comparison map HTML: %s', out_file_map)
+    logger.info('Wrote interactive master comparison map HTML: %s', out_file_map)
     return out_file_map
 
 
@@ -3539,6 +4647,7 @@ def generate_stat_comparisons(
     logger,
     make_bar_plots=False,
     overlap_csv=None,
+    datum='MLLW',
 ):
     """Read skill stat CSVs and plot interactive 1-to-1 scatters, bars, and maps."""
     start_str = start_date.replace('T', ' ').replace('Z', '')
@@ -3562,8 +4671,11 @@ def generate_stat_comparisons(
     stats_dir_name = dir_params.get('stats_dir', 'stats')
     visual_dir_name = dir_params.get('visual_dir', 'visual')
 
+    pair_dir_name = dir_params.get('1d_pair_dir', '1d_pair')
+    pair_dir = os.path.join(home_path, data_dir, skill_dir, pair_dir_name)
     stats_dir = os.path.join(home_path, data_dir, skill_dir, stats_dir_name)
     vis_dir = os.path.join(home_path, data_dir, visual_dir_name, 'comparisons')
+    ts_dir = os.path.join(vis_dir, 'time_series')
     summary_dir = os.path.join(vis_dir, 'summary_plots')
     scatter_dir = os.path.join(vis_dir, 'scatter_plots')
     maps_dir = os.path.join(vis_dir, 'maps')
@@ -3698,6 +4810,15 @@ def generate_stat_comparisons(
         casts_to_process = [
             c.strip() for c in whichcasts.split(',') if c.strip()
         ]
+
+        map_vars_list = []
+        for v in vars_to_process_raw:
+            if v == 'currents':
+                map_vars_list.extend(['currents', 'currents_dir'])
+            else:
+                map_vars_list.append(v)
+        map_vars_set = set(map_vars_list)
+        map_bundles_by_cast = {c: [] for c in casts_to_process}
 
         for var in vars_to_process:
             csv_var = variable_keywords.get(var, var)
@@ -3996,24 +5117,40 @@ def generate_stat_comparisons(
                         )
                         _write_figure_html(fig_stat_scat, out_file_scat)
 
-                # Comparison Map paired with synchronized Cleveland station inspector
-                _build_and_write_comparison_map(
-                    var_data,
-                    models,
-                    stats_to_plot,
-                    var,
-                    base_var,
-                    display_var,
-                    cast_title,
-                    cast_file,
-                    file_var,
-                    comp_prefix,
-                    start_str,
-                    end_str,
-                    x1,
-                    maps_dir,
-                    logger,
-                )
+                if var in map_vars_set:
+                    map_bundles_by_cast[cast].append(
+                        {
+                            'var_key': var,
+                            'base_var': base_var,
+                            'display_var': display_var,
+                            'x1': x1,
+                            'var_data': var_data,
+                            'cast_title': cast_title,
+                            'cast_file': cast_file,
+                            'cast_raw': cast_str,
+                        }
+                    )
+
+        for cast in casts_to_process:
+            bundles = map_bundles_by_cast.get(cast) or []
+            if not bundles:
+                continue
+            _build_and_write_master_comparison_map(
+                bundles,
+                models,
+                stats_to_plot,
+                bundles[0]['cast_title'],
+                bundles[0]['cast_file'],
+                bundles[0]['cast_raw'],
+                comp_prefix,
+                start_str,
+                end_str,
+                datum,
+                maps_dir,
+                logger,
+                pair_dir=pair_dir,
+                ts_dir=ts_dir,
+            )
 
         logger.info('Saved stats comparisons to %s', vis_dir)
     except (KeyError, ValueError, OSError) as err:
@@ -4070,6 +5207,7 @@ def run_skill_assessment(ofs_name, filetype, args, logger, create_1dplot):
     prop.horizonskill = False
     prop.forecast_hr = 'now'
     prop.var_list = args.var_selection
+    prop.currents_bins_csv = getattr(args, 'currents_bins_csv', None)
     prop.aux_vars = ''
     prop.filecheck = False
     prop.config_file = args.config
@@ -4526,6 +5664,7 @@ def main(args):
         logger,
         make_bar_plots=args.make_bar_plots,
         overlap_csv=overlap_csv,
+        datum=args.datum,
     )
 
     logger.info('Program Complete!')
@@ -4590,6 +5729,14 @@ if __name__ == '__main__':
         '--filetype4',
         default='stations',
         help='OFS filetype for ofs4: fields or stations',
+    )
+    parser.add_argument(
+        '-cb',
+        '--currents_bins_csv',
+        default=None,
+        help='Optional path to a CSV that pins which CO-OPS ADCP bins are '
+        'processed and/or overrides their depth/orientation/name '
+        '(forwarded to create_1dplot as currents_bins_csv).',
     )
     parser.add_argument('-c', '--config', help='Path to config file')
     parser.add_argument(
