@@ -21,6 +21,7 @@ Created on Mon Jul  6 13:58:20 2026
 """
 
 import argparse
+import contextlib
 import glob
 import html
 import inspect
@@ -58,6 +59,62 @@ _CAST_KEYWORDS = {
 }
 
 _TRUTHY_FLAGS = {'true', '1', '1.0', 'yes', 't'}
+
+_VIRTUAL_BIN_RE = re.compile(r'^(.+)_b\d+$', re.IGNORECASE)
+_CHS_UUID_RE = re.compile(r'^[0-9a-f]{24}$', re.IGNORECASE)
+_SKILL_CSV_PREFIX_TOKENS = (
+    'all_',
+    'water_level',
+    'water_temperature',
+    'temperature',
+    'salinity',
+    'currents',
+)
+
+_WL_ONLY_OFSES = frozenset({'stofs_2d_glo'})
+_WL_VAR_TOKENS = frozenset(
+    {'water_level', 'wl', 'water_level_hw', 'water_level_lw'}
+)
+
+
+def _ofs_supports_variable(ofs_name, var_name):
+    """Return True when ofs_name supports the requested variable."""
+    ofs_clean = str(ofs_name or '').strip().lower()
+    if ofs_clean in _WL_ONLY_OFSES:
+        return str(var_name or '').strip().lower() in _WL_VAR_TOKENS
+    return True
+
+
+def _supported_vars_for_ofs(ofs_name, variables):
+    """Filter variable names to those supported by ofs_name."""
+    return [v for v in variables if _ofs_supports_variable(ofs_name, v)]
+
+
+def _base_station_id(station_id):
+    """Strip CO-OPS virtual ADCP bin suffix (e.g. 'cb0102_b01' -> 'cb0102')."""
+    text = str(station_id or '').strip()
+    match = _VIRTUAL_BIN_RE.match(text)
+    return match.group(1) if match else text
+
+
+def _station_in_overlap(station_id, overlap_ids):
+    """Return True when station_id (or its parent ADCP ID) belongs to overlap_ids."""
+    if overlap_ids is None:
+        return True
+    sid = str(station_id or '').strip()
+    return sid in overlap_ids or _base_station_id(sid) in overlap_ids
+
+
+def _is_ofs_skill_csv(filename, ofs):
+    """Return True if filename is a 1D skill CSV belonging specifically to ofs."""
+    lower = os.path.basename(filename).lower()
+    if not lower.endswith('.csv') or 'skill_2d' in lower:
+        return False
+    prefix = f'skill_{ofs.lower()}_'
+    if not lower.startswith(prefix):
+        return False
+    rem = lower[len(prefix) :]
+    return any(rem.startswith(tok) for tok in _SKILL_CSV_PREFIX_TOKENS)
 
 _FILETYPE_LABELS = {
     'stations': 'station files',
@@ -229,6 +286,18 @@ def _collect_cli_models(args, logger=None):
             print(f'CRITICAL ERROR: {msg}')
         sys.exit(1)
 
+    for ofs_clean, ft_clean in raw_models:
+        if ofs_clean == 'stofs_2d_glo' and ft_clean != 'stations':
+            msg = (
+                "STOFS_2D_GLO is only available as 'stations' output files "
+                f"(received filetype '{ft_clean}')."
+            )
+            if logger is not None:
+                logger.error(msg)
+            else:
+                print(f'CRITICAL ERROR: {msg}')
+            sys.exit(1)
+
     return _resolve_models(raw_models)
 
 
@@ -393,6 +462,17 @@ def generate_comparisons(
     for var in vars_to_process:
         display_var = var.replace('_', ' ').title()
         short_var = _VAR_MAP.get(var, var)
+        var_models = [
+            m for m in models if _ofs_supports_variable(m['ofs'], var)
+        ]
+        if len(var_models) < 2:
+            logger.info(
+                'Fewer than 2 compared models support %s; '
+                'skipping %s time series comparisons.',
+                var,
+                var,
+            )
+            continue
 
         var_stations = _filter_stations_for_variable(
             inventory, station_col, short_var, overlap_stations
@@ -463,7 +543,7 @@ def generate_comparisons(
                     found_by_key = {}
                     missing_labels = []
                     all_bins = []
-                    for m in models:
+                    for m in var_models:
                         wildcard = os.path.join(
                             pair_dir,
                             f"{m['ofs']}_{short_var}_{station}_*_{cast}_{m['filetype']}_pair.int",
@@ -511,7 +591,7 @@ def generate_comparisons(
 
                     matched_models = []
                     missing_labels = []
-                    for m in models:
+                    for m in var_models:
                         if short_var == 'cu' and depth_bin:
                             pattern = os.path.join(
                                 pair_dir,
@@ -3008,6 +3088,7 @@ def _write_interactive_comparison_map_html(
       color: #1d4ed8;
       margin-left: 4px;
       vertical-align: middle;
+      white-space: nowrap;
     }}
     .ts-card {{
       background: #ffffff;
@@ -3159,7 +3240,7 @@ def _write_interactive_comparison_map_html(
         <div class="ctrl-group">
           <span class="ctrl-label">Color by</span>
           <div class="seg-bar" id="mode-seg-bar">
-            <button type="button" class="seg-btn active" data-mode="best_model">Best Model</button>
+            <button type="button" class="seg-btn active" data-mode="best_model">Lowest RMSE</button>
             <button type="button" class="seg-btn" data-mode="spread">Model Spread</button>
           </div>
         </div>
@@ -3377,9 +3458,14 @@ def _write_interactive_comparison_map_html(
         statSegBar.appendChild(btn);
       }});
 
+      const activeMeta = vData.stat_meta[activeStat];
+      const objLabel = (activeMeta && activeMeta.best_label) ? activeMeta.best_label : 'Lowest RMSE';
       const modeBtns = modeSegBar.querySelectorAll('.seg-btn');
       modeBtns.forEach(function(btn) {{
         btn.classList.toggle('active', btn.dataset.mode === activeMode);
+        if (btn.dataset.mode === 'best_model') {{
+          btn.textContent = objLabel;
+        }}
       }});
     }}
 
@@ -3439,10 +3525,19 @@ def _write_interactive_comparison_map_html(
         DATA.selection_traces.forEach(function(i) {{ visArr[i] = true; }});
       }}
       const newTitle = DATA.view_titles[viewKey] || '';
+      const activeMeta = vData.stat_meta[activeStat];
+      const objLabel = (activeMeta && activeMeta.best_label) ? activeMeta.best_label : 'Lowest RMSE';
       const layoutUpdate = {{
         'title.text': newTitle,
-        'showlegend': (activeMode === 'best_model')
+        'showlegend': (activeMode === 'best_model'),
+        'legend.title.text': '<b>' + objLabel + '</b>'
       }};
+      if (DATA.view_margins && DATA.view_margins[viewKey]) {{
+        layoutUpdate['margin.t'] = DATA.view_margins[viewKey];
+      }}
+      if (DATA.view_legend_ys && DATA.view_legend_ys[viewKey]) {{
+        layoutUpdate['legend.y'] = DATA.view_legend_ys[viewKey];
+      }}
       if (isVarSwitch && !pinnedStation && vData.map_center) {{
         layoutUpdate['map.center'] = vData.map_center;
         layoutUpdate['map.zoom'] = vData.map_zoom;
@@ -3458,8 +3553,12 @@ def _write_interactive_comparison_map_html(
     }}
 
     function renderFooter() {{
+      const vData = curVar();
+      const activeMeta = vData.stat_meta[activeStat];
+      const objLabel = (activeMeta && activeMeta.best_label) ? activeMeta.best_label : 'Lowest RMSE';
+      const objPhrase = objLabel.charAt(0).toLowerCase() + objLabel.slice(1);
       if (activeMode === 'best_model') {{
-        footEl.innerHTML = '<b>Map encoding:</b> Marker color shows the best-performing model at each station; marker size scales with inter-model spread (max &minus; min). Hover any station to preview or click to pin.';
+        footEl.innerHTML = '<b>Map encoding:</b> Marker color shows the model with the ' + esc(objPhrase) + ' at each station; marker size scales with inter-model spread (max &minus; min). Hover any station to preview or click to pin.';
       }} else {{
         footEl.innerHTML = '<b>Map encoding:</b> Marker color and size encode inter-model spread (max &minus; min) to highlight hotspots of model disagreement. Hover any station to preview or click to pin.';
       }}
@@ -3586,9 +3685,11 @@ def _write_interactive_comparison_map_html(
       if (st.depth) {{
         coordBits.push('Obs depth ' + st.depth + ' m');
       }}
+      const activeMeta = vData.stat_meta[activeStat];
+      const objLabel = (activeMeta && activeMeta.best_label) ? activeMeta.best_label : 'Lowest RMSE';
       const stActive = st.stats[activeStat];
       if (stActive && stActive.best_models && stActive.best_models.length) {{
-        coordBits.push('Best: ' + stActive.best_models.join(', '));
+        coordBits.push(objLabel + ': ' + stActive.best_models.join(', '));
       }}
       coordsEl.textContent = coordBits.join(' \u2022 ');
 
@@ -3608,7 +3709,6 @@ def _write_interactive_comparison_map_html(
 
       const statOrder = vData.stat_order;
       let cardsHtml = '';
-      const activeMeta = vData.stat_meta[activeStat];
       if (activeMeta) {{
         const stStat = st.stats[activeStat];
         const spreadTxt = (stStat && stStat.spread !== null && stStat.spread !== undefined)
@@ -3623,7 +3723,7 @@ def _write_interactive_comparison_map_html(
         cardsHtml = '<div class="cv-card">' +
           '<div class="cv-card-hdr">' +
             '<span class="cv-card-title">' + esc(activeMeta.display) + unitLabel + '</span>' +
-            '<span class="cv-card-meta">Spread: <b>' + esc(spreadTxt) + '</b> &middot; Best: <b>' + esc(bestTxt) + '</b></span>' +
+            '<span class="cv-card-meta">Spread: <b>' + esc(spreadTxt) + '</b> &middot; ' + esc(objLabel) + ': <b>' + esc(bestTxt) + '</b></span>' +
           '</div>' +
           buildMiniClevelandSvg(activeStat, stStat, activeMeta) +
         '</div>';
@@ -3643,7 +3743,7 @@ def _write_interactive_comparison_map_html(
           '<svg width="11" height="11" viewBox="0 0 12 12" style="vertical-align:middle;margin-right:5px">' +
             markerShapeSvg(m.symbol, m.color, 6, 6, 4.5) +
           '</svg>' + esc(m.short) +
-          (actBest ? '<span class="best-tag">Best</span>' : '') +
+          (actBest ? '<span class="best-tag">' + esc(objLabel) + '</span>' : '') +
           '</td>';
         statOrder.forEach(function(sk) {{
           const stStat = st.stats[sk];
@@ -4075,6 +4175,30 @@ def _write_interactive_comparison_map_html(
         fh.write(html_doc)
 
 
+def _format_map_models_title(active_models):
+    """Build wrapped bold header '<M1> vs <M2> ...', line count, and font size."""
+    plain = [m['label'] for m in active_models]
+    colored = [
+        f'<span style="color:{m["color"]}">{m["label"]}</span>'
+        for m in active_models
+    ]
+    plain_single = ' vs '.join(plain)
+    if len(plain) <= 2:
+        if len(plain_single) <= 68:
+            return ' vs '.join(colored), 1, 15.5
+        return f'{colored[0]} vs<br>{colored[1]}', 2, 15.5
+    if len(plain) == 3:
+        if len(plain_single) <= 68:
+            return ' vs '.join(colored), 1, 15
+        return f'{colored[0]} vs {colored[1]} vs<br>{colored[2]}', 2, 15
+    plain_l1 = f'{plain[0]} vs {plain[1]} vs'
+    plain_l2 = f'{plain[2]} vs {plain[3]}'
+    line1 = f'{colored[0]} vs {colored[1]} vs'
+    line2 = f'{colored[2]} vs {colored[3]}'
+    font_sz = 14.5 if max(len(plain_l1), len(plain_l2)) > 68 else 15
+    return f'{line1}<br>{line2}', 2, font_sz
+
+
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
 def _build_and_write_master_comparison_map(
     var_bundles,
@@ -4097,18 +4221,15 @@ def _build_and_write_master_comparison_map(
         return None
 
     fig_map = go.Figure()
+    fig_height = 670 if len(models) >= 3 else 645
     view_traces = {}
     view_titles = {}
+    view_margins = {}
+    view_legend_ys = {}
     variables_payload = {}
     valid_var_order = []
     map_trace_idx = 0
-
-    if len(models) == 2:
-        map_models_hdr = (
-            f"{models[0]['label']} vs {models[1]['label']} Comparison Map"
-        )
-    else:
-        map_models_hdr = 'Multi-Model Comparison Map'
+    plain_models_hdr = ' vs '.join(m['label'] for m in models)
 
     preferred_order = ['rmse', 'central_freq', 'bias']
     ordered_stats = [
@@ -4124,6 +4245,27 @@ def _build_and_write_master_comparison_map(
         var_display = _MAP_VAR_LABELS.get(var_key, bundle['display_var'])
         x1 = bundle['x1']
         var_data = bundle['var_data']
+        bundle_models = [
+            m for m in models if _ofs_supports_variable(m['ofs'], var_key)
+        ] or list(models)
+        var_hdr_html, hdr_lines, hdr_font_sz = _format_map_models_title(
+            bundle_models
+        )
+        # Title line 0 baseline sits at y=20px (pad.t=20, font=15px -> 19.5px/line);
+        # 3-line block ends ~62.5px, 4-line block ends ~82.0px.
+        legend_top_px = 88.0 if hdr_lines > 1 else 68.0
+        legend_y_val = round(1.0 - (legend_top_px / fig_height), 4)
+        legend_rows = (
+            2
+            if (
+                len(bundle_models) >= 4
+                or sum(len(m['label']) for m in bundle_models) > 74
+            )
+            else 1
+        )
+        legend_h_px = 63 if legend_rows == 2 else 44
+        best_top_margin = int(legend_top_px + legend_h_px + 6)
+        spread_top_margin = 90 if hdr_lines > 1 else 70
 
         has_coords = (
             '_lon' in var_data.columns
@@ -4267,6 +4409,7 @@ def _build_and_write_master_comparison_map(
             if stat_key == 'rmse':
                 stat_meta[stat_key] = {
                     'display': stat_display,
+                    'best_label': 'Lowest RMSE',
                     'unit': unit_str,
                     'range': [0.0, _ymax_for_rmse(all_stat_vals, x1)],
                     'thresholds': [x1] if x1 > 0 else [],
@@ -4276,6 +4419,7 @@ def _build_and_write_master_comparison_map(
             elif stat_key == 'central_freq':
                 stat_meta[stat_key] = {
                     'display': stat_display,
+                    'best_label': 'Highest central freq.',
                     'unit': '%',
                     'range': [_cf_xmin(all_stat_vals), 101.5],
                     'thresholds': [90.0],
@@ -4289,6 +4433,7 @@ def _build_and_write_master_comparison_map(
                 bound = max_abs * 1.15 if max_abs > 0 else 0.5
                 stat_meta[stat_key] = {
                     'display': stat_display,
+                    'best_label': 'Lowest bias',
                     'unit': unit_str,
                     'range': [-bound, bound],
                     'thresholds': [-x1, x1] if x1 > 0 else [],
@@ -4299,11 +4444,13 @@ def _build_and_write_master_comparison_map(
             # --- Mode A: Best Model coloring (no map hover popup) ---
             best_view_key = f'{var_key}__{stat_key}__best_model'
             view_traces[best_view_key] = []
+            view_margins[best_view_key] = best_top_margin
+            view_legend_ys[best_view_key] = legend_y_val
             view_titles[best_view_key] = (
-                f'<span style="font-size:17px;color:{_TEXT_PRIMARY}">'
-                f'<b>{map_models_hdr}</b></span><br>'
-                f'<span style="font-size:14px;color:{_TEXT_SECONDARY}">'
-                f'{var_display} ({cast_title}) — {stat_display} (Best Model)</span><br>'
+                f'<span style="font-size:{hdr_font_sz}px;color:{_TEXT_PRIMARY}">'
+                f'<b>{var_hdr_html}</b></span><br>'
+                f'<span style="font-size:13.5px;color:{_TEXT_SECONDARY}">'
+                f'{var_display} ({cast_title}) — {stat_display}</span><br>'
                 f'<span style="font-size:12px;color:{_TEXT_MUTED}">'
                 f'{start_str} – {end_str} UTC</span>'
             )
@@ -4365,10 +4512,11 @@ def _build_and_write_master_comparison_map(
             # --- Mode B: Model Spread continuous coloring (no map hover popup) ---
             spread_view_key = f'{var_key}__{stat_key}__spread'
             view_traces[spread_view_key] = []
+            view_margins[spread_view_key] = spread_top_margin
             view_titles[spread_view_key] = (
-                f'<span style="font-size:17px;color:{_TEXT_PRIMARY}">'
-                f'<b>{map_models_hdr}</b></span><br>'
-                f'<span style="font-size:14px;color:{_TEXT_SECONDARY}">'
+                f'<span style="font-size:{hdr_font_sz}px;color:{_TEXT_PRIMARY}">'
+                f'<b>{var_hdr_html}</b></span><br>'
+                f'<span style="font-size:13.5px;color:{_TEXT_SECONDARY}">'
                 f'{var_display} ({cast_title}) — {stat_display} (Model Spread)</span><br>'
                 f'<span style="font-size:12px;color:{_TEXT_MUTED}">'
                 f'{start_str} – {end_str} UTC</span>'
@@ -4559,18 +4707,25 @@ def _build_and_write_master_comparison_map(
     init_vdata = variables_payload[initial_var]
     initial_stat = init_vdata['initial_stat']
     initial_mode = 'best_model'
-    initial_title = view_titles[f'{initial_var}__{initial_stat}__{initial_mode}']
+    initial_view_key = f'{initial_var}__{initial_stat}__{initial_mode}'
+    initial_title = view_titles[initial_view_key]
+    initial_top_margin = view_margins.get(
+        initial_view_key, 139 if len(models) >= 3 else 118
+    )
+    initial_legend_y = view_legend_ys.get(initial_view_key, 0.867)
+    initial_best_label = init_vdata['stat_meta'][initial_stat]['best_label']
 
     fig_map.update_layout(
         title=dict(
             text=initial_title,
-            font=dict(size=17, color=_TEXT_PRIMARY, family=_PLOT_FONT),
-            y=0.98,
+            font=dict(size=15, color=_TEXT_PRIMARY, family=_PLOT_FONT),
+            y=1.0,
             yref='container',
             x=0.0,
             xref='paper',
             xanchor='left',
             yanchor='top',
+            pad=dict(t=20),
         ),
         font=dict(family=_PLOT_FONT, color=_TEXT_SECONDARY),
         paper_bgcolor='white',
@@ -4582,13 +4737,14 @@ def _build_and_write_master_comparison_map(
         showlegend=True,
         legend=dict(
             title=dict(
-                text='<b>Model with highest skill</b>',
+                text=f'<b>{initial_best_label}</b>',
                 side='top',
                 font=dict(size=11.5, color=_TEXT_PRIMARY, family=_PLOT_FONT),
             ),
             orientation='h',
-            yanchor='bottom',
-            y=1.015,
+            yref='container',
+            yanchor='top',
+            y=initial_legend_y,
             xanchor='left',
             x=0.0,
             bgcolor=_PANEL_BG,
@@ -4598,8 +4754,8 @@ def _build_and_write_master_comparison_map(
             itemdoubleclick=False,
         ),
         autosize=True,
-        margin=dict(t=150 if len(models) >= 3 else 136, b=10, l=6, r=8),
-        height=655,
+        margin=dict(t=initial_top_margin, b=10, l=6, r=8),
+        height=fig_height,
     )
 
     payload = {
@@ -4617,6 +4773,8 @@ def _build_and_write_master_comparison_map(
         'variables': variables_payload,
         'view_traces': view_traces,
         'view_titles': view_titles,
+        'view_margins': view_margins,
+        'view_legend_ys': view_legend_ys,
         'selection_traces': selection_traces,
         'total_traces': len(fig_map.data),
         'initial_var': initial_var,
@@ -4627,7 +4785,7 @@ def _build_and_write_master_comparison_map(
         maps_dir,
         f'{comp_prefix}_{cast_file}_master_map.html',
     )
-    page_title = f'{map_models_hdr} ({cast_title})'
+    page_title = f'{plain_models_hdr} ({cast_title})'
     _write_interactive_comparison_map_html(
         fig_map, out_file_map, payload, page_title
     )
@@ -4685,16 +4843,29 @@ def generate_stat_comparisons(
     comp_prefix = '_vs_'.join(m['key'] for m in models)
     join_keys = ['ID', '_bin_key', 'variable', 'type']
 
-    overlap_ids = None
-    if overlap_csv and os.path.isfile(overlap_csv) and os.path.getsize(overlap_csv) > 0:
-        try:
-            inv_df = pd.read_csv(
-                overlap_csv, dtype={'ID': str, 'Unnamed: 0': str}
-            )
-            st_col = 'ID' if 'ID' in inv_df.columns else inv_df.columns[0]
-            overlap_ids = set(inv_df[st_col].astype(str).unique())
-        except (OSError, ValueError, KeyError, pd.errors.EmptyDataError):
-            overlap_ids = None
+    control_dir = os.path.join(
+        home_path, dir_params.get('control_files_dir', 'control_files')
+    )
+    overlap_ids = _read_inventory_ids(overlap_csv)
+    if overlap_ids and any(_CHS_UUID_RE.match(s) for s in overlap_ids):
+        overlap_ids = set(overlap_ids)
+        for m in models:
+            inv_m = os.path.join(control_dir, f"inventory_all_{m['ofs']}.csv")
+            if _read_inventory_ids(inv_m) == overlap_ids:
+                for short_v in ('wl', 'temp', 'salt', 'cu'):
+                    ctl_m = os.path.join(
+                        control_dir, f"{m['ofs']}_{short_v}_station.ctl"
+                    )
+                    if os.path.isfile(ctl_m) and os.path.getsize(ctl_m) > 0:
+                        try:
+                            _, ctl_entries = _parse_station_ctl_blocks(ctl_m)
+                            for sid_c, first_l, _ in ctl_entries:
+                                if '_CHS ' in first_l:
+                                    overlap_ids.add(sid_c)
+                        except OSError:
+                            pass
+
+    req_vars_norm = _normalize_token_list(var_selection)
 
     try:
         all_merged = None
@@ -4704,6 +4875,15 @@ def generate_stat_comparisons(
             if not os.path.exists(m_file):
                 m_file = os.path.join(home_path, csv_name)
             if not os.path.exists(m_file):
+                if not _supported_vars_for_ofs(m['ofs'], req_vars_norm):
+                    logger.info(
+                        'Skipping stats file %s: %s does not support any '
+                        'requested variable (%s).',
+                        csv_name,
+                        m['label'],
+                        var_selection,
+                    )
+                    continue
                 logger.error(
                     'Stats file %s not found. Searched %s and %s.',
                     csv_name,
@@ -4762,22 +4942,37 @@ def generate_stat_comparisons(
                 .iloc[:, 0]
             )
 
-        present_cols = [f"_present_{m['key']}" for m in models]
+        if overlap_ids is not None:
+            in_overlap_mask = all_merged['ID'].map(
+                lambda sid: _station_in_overlap(sid, overlap_ids)
+            )
+            dropped_rows = int((~in_overlap_mask).sum())
+            if dropped_rows > 0:
+                logger.info(
+                    'Filtered %d non-overlap station row(s) from stats comparison tables.',
+                    dropped_rows,
+                )
+            all_merged = all_merged[in_overlap_mask].reset_index(drop=True)
+
+        if all_merged is None:
+            logger.error('No statistical tables available to compare.')
+            sys.exit(1)
+
+        present_cols = [
+            f"_present_{m['key']}"
+            for m in models
+            if f"_present_{m['key']}" in all_merged.columns
+        ]
         all_merged[present_cols] = all_merged[present_cols].fillna(0)
         merged = all_merged[
             all_merged[present_cols].sum(axis=1) >= 2
         ].reset_index(drop=True)
 
-        # For station summary bar plots, include every overlapping station that
-        # has data in >=1 model so all available models are shown per station.
-        if overlap_ids is not None:
-            bar_merged = all_merged[
-                all_merged['ID'].isin(overlap_ids)
-            ].reset_index(drop=True)
-            if bar_merged.empty:
-                bar_merged = merged
-        else:
-            bar_merged = merged
+        # For station summary dot/bar plots, include every overlapping station
+        # that has data in >=1 model so all available models are shown.
+        bar_merged = all_merged[
+            all_merged[present_cols].sum(axis=1) >= 1
+        ].reset_index(drop=True)
 
         if merged.empty and bar_merged.empty:
             logger.error(
@@ -4822,6 +5017,11 @@ def generate_stat_comparisons(
 
         for var in vars_to_process:
             csv_var = variable_keywords.get(var, var)
+            var_models = [
+                m for m in models if _ofs_supports_variable(m['ofs'], var)
+            ]
+            if not var_models:
+                continue
 
             for cast in casts_to_process:
                 csv_cast = _CAST_KEYWORDS.get(cast, cast)
@@ -4868,7 +5068,7 @@ def generate_stat_comparisons(
 
                 _write_rmse_summary_dotplot(
                     bar_var_data,
-                    models,
+                    var_models,
                     var,
                     base_var,
                     display_var,
@@ -4884,7 +5084,7 @@ def generate_stat_comparisons(
                 )
                 _write_central_freq_summary_dotplot(
                     bar_var_data,
-                    models,
+                    var_models,
                     var,
                     base_var,
                     display_var,
@@ -4898,13 +5098,13 @@ def generate_stat_comparisons(
                     logger,
                 )
 
-                if var_data.empty:
+                if var_data.empty or len(var_models) < 2:
                     continue
 
                 for stat_key, stat_display in stats_to_plot.items():
                     stat_cols_present = [
                         f"{stat_key}_{m['key']}"
-                        for m in models
+                        for m in var_models
                         if f"{stat_key}_{m['key']}" in var_data.columns
                     ]
                     if len(stat_cols_present) < 2:
@@ -4931,7 +5131,7 @@ def generate_stat_comparisons(
                             ).reset_index(drop=True)
                         opt_labels = _station_x_labels(opt_df, base_var)
                         fig_bar = go.Figure()
-                        for m in models:
+                        for m in var_models:
                             col_m = f"{stat_key}_{m['key']}"
                             if col_m not in opt_df.columns:
                                 continue
@@ -4993,7 +5193,9 @@ def generate_stat_comparisons(
                                 annotation_font=dict(color='red', size=13),
                             )
 
-                        models_bar_hdr = ' vs '.join(m['label'] for m in models)
+                        models_bar_hdr = ' vs '.join(
+                            m['label'] for m in var_models
+                        )
                         bar_title = (
                             f'<b>Station-by-Station {stat_display} Comparison '
                             f'({models_bar_hdr}): '
@@ -5100,7 +5302,7 @@ def generate_stat_comparisons(
                     # Option A 1-to-1 Scatter Plot (single panel for N=2; subplot grid for N=3,4)
                     fig_stat_scat = _build_pairwise_scatter_figure(
                         var_data,
-                        models,
+                        var_models,
                         stat_key,
                         stat_display,
                         display_var,
@@ -5187,7 +5389,447 @@ def setup_logger(home_path, config_file_arg):
     return logger
 
 
-def run_skill_assessment(ofs_name, filetype, args, logger, create_1dplot):
+_GLOFS_LAKE_OFFSETS = {
+    'leofs': 173.5,
+    'lmhofs': 176.0,
+    'lsofs': 183.2,
+    'loofs': 74.2,
+    'loofs2': 74.2,
+}
+
+
+def _normalize_station_owners(station_owner_arg):
+    """Normalize CLI station_owner string into the list form create_1dplot uses."""
+    owners = [
+        tok.strip().lower()
+        for tok in str(station_owner_arg or '').replace(',', ' ').split()
+        if tok.strip()
+    ]
+    if 'list' in owners:
+        return ['co-ops', 'ndbc', 'usgs', 'chs', 'list']
+    return owners
+
+
+def _normalize_token_list(raw_arg):
+    """Split comma- or whitespace-delimited CLI strings into lowercase tokens."""
+    return [
+        tok.strip().lower()
+        for tok in str(raw_arg or '').replace(',', ' ').split()
+        if tok.strip()
+    ]
+
+
+def _build_inventory_signature(ofs, args):
+    """Build cache_manifest inventory signature matching write_obs_ctlfile."""
+    owners = _normalize_station_owners(args.station_owner)
+    cb_csv = getattr(args, 'currents_bins_csv', None)
+    sig_params = inspect.signature(
+        cache_manifest.inventory_signature
+    ).parameters
+    if 'currents_bins_csv' in sig_params:
+        return cache_manifest.inventory_signature(
+            ofs, args.start_date, args.end_date, owners, cb_csv
+        )
+    return cache_manifest.inventory_signature(
+        ofs, args.start_date, args.end_date, owners
+    )
+
+
+def _read_inventory_ids(csv_path):
+    """Return set of station IDs from an inventory CSV, or None if unavailable."""
+    if not csv_path or not os.path.isfile(csv_path) or os.path.getsize(csv_path) == 0:
+        return None
+    try:
+        df_inv = pd.read_csv(csv_path, dtype={'ID': str, 'Unnamed: 0': str})
+    except (OSError, ValueError, pd.errors.EmptyDataError):
+        return None
+    if df_inv.empty:
+        return set()
+    st_col = 'ID' if 'ID' in df_inv.columns else df_inv.columns[0]
+    return set(df_inv[st_col].dropna().astype(str).str.strip())
+
+
+def _build_signature_prop(ofs_name, filetype, args):
+    """Build a ModelProperties pre-normalized to match create_1dplot's run_signature."""
+    prop = model_properties.ModelProperties()
+    prop.ofs = str(ofs_name).strip().lower()
+    prop.path = args.home_path
+    prop.start_date_full = args.start_date
+    prop.end_date_full = args.end_date
+    prop.whichcasts = _normalize_token_list(args.whichcasts)
+    prop.datum = str(args.datum or 'MLLW').strip().upper()
+    prop.ofsfiletype = str(filetype or 'stations').strip().lower()
+    prop.stationowner = _normalize_station_owners(args.station_owner)
+    prop.horizonskill = False
+    prop.forecast_hr = 'now'
+    prop.var_list = _supported_vars_for_ofs(
+        prop.ofs, _normalize_token_list(args.var_selection)
+    )
+    prop.currents_bins_csv = getattr(args, 'currents_bins_csv', None)
+    prop.aux_vars = ''
+    prop.filecheck = False
+    prop.config_file = args.config
+    prop.user_input_location = False
+    return prop
+
+
+def _can_share_variable_obs(src_ofs, dst_ofs, variable, datum, whichcasts):
+    """Return True when observation .ctl and .obs files are compatible across OFS."""
+    src_l = str(src_ofs).strip().lower()
+    dst_l = str(dst_ofs).strip().lower()
+    if src_l == dst_l:
+        return True
+    # forecast_a reshuffles start/end dates per OFS cycle via get_fcst_dates
+    if 'forecast_a' in whichcasts:
+        return False
+    if variable != 'water_level':
+        return True
+    datum_up = str(datum or 'MLLW').strip().upper()
+    if datum_up == 'MSL' and (('stofs' in src_l) != ('stofs' in dst_l)):
+        return False
+    return _GLOFS_LAKE_OFFSETS.get(src_l) == _GLOFS_LAKE_OFFSETS.get(dst_l)
+
+
+def _parse_station_ctl_blocks(ctl_path):
+    """Parse a station.ctl file into (header_lines, [(sid, first_line, coord_lines)])."""
+    with open(ctl_path, encoding='utf-8') as fh:
+        raw_lines = fh.readlines()
+
+    header_lines = []
+    entries = []
+    idx = 0
+    while idx < len(raw_lines):
+        line = raw_lines[idx]
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            if not entries:
+                header_lines.append(line)
+            idx += 1
+            continue
+
+        coord_lines = []
+        idx += 1
+        while idx < len(raw_lines):
+            nxt = raw_lines[idx]
+            if not nxt.strip():
+                idx += 1
+                continue
+            if nxt[0].isspace():
+                coord_lines.append(nxt)
+                idx += 1
+            else:
+                break
+
+        sid = stripped.split()[0]
+        entries.append((sid, line, coord_lines))
+
+    return header_lines, entries
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches
+def _clone_variable_obs_from_donor(
+    src_ofs,
+    src_filetype,
+    dst_ofs,
+    dst_filetype,
+    variable,
+    args,
+    control_dir,
+    obs_dir,
+    logger,
+    overlap_ids=None,
+):
+    """Clone or re-stamp station.ctl and .obs files for one variable from src_ofs to dst_ofs."""
+    name_var = _VAR_MAP.get(variable, variable)
+    src_ctl = os.path.join(control_dir, f'{src_ofs}_{name_var}_station.ctl')
+    if not os.path.isfile(src_ctl) or os.path.getsize(src_ctl) == 0:
+        return False
+
+    run_sig_fn = getattr(cache_manifest, 'run_signature', None)
+    is_fresh_fn = getattr(cache_manifest, 'artifact_is_fresh', None)
+
+    src_prop = _build_signature_prop(src_ofs, src_filetype, args)
+    dst_prop = _build_signature_prop(dst_ofs, dst_filetype, args)
+    src_sig = (
+        run_sig_fn(src_prop, variable=variable) if callable(run_sig_fn) else {}
+    )
+    dst_sig = (
+        run_sig_fn(dst_prop, variable=variable) if callable(run_sig_fn) else {}
+    )
+
+    if callable(is_fresh_fn) and callable(run_sig_fn):
+        if not is_fresh_fn(src_ctl, src_sig):
+            return False
+
+    try:
+        header_lines, entries = _parse_station_ctl_blocks(src_ctl)
+    except OSError:
+        return False
+    if not entries:
+        return False
+
+    os.makedirs(obs_dir, exist_ok=True)
+    kept_blocks = []
+    shared_count = 0
+
+    for sid, first_line, coord_lines in entries:
+        if not _station_in_overlap(sid, overlap_ids):
+            continue
+        src_obs = os.path.join(
+            obs_dir, f'{sid}_{src_ofs}_{name_var}_station.obs'
+        )
+        if not os.path.isfile(src_obs) or os.path.getsize(src_obs) == 0:
+            continue
+        if callable(is_fresh_fn) and callable(run_sig_fn):
+            if not is_fresh_fn(src_obs, src_sig):
+                continue
+
+        dst_obs = os.path.join(
+            obs_dir, f'{sid}_{dst_ofs}_{name_var}_station.obs'
+        )
+        if src_ofs != dst_ofs:
+            shutil.copyfile(src_obs, dst_obs)
+        cache_manifest.record_artifact(dst_obs, dst_sig, obs_dir, logger)
+        shared_count += 1
+
+        if src_ofs != dst_ofs:
+            m_hdr = re.match(
+                r'^(\S+)(\s+)(\S+)(.*)$', first_line.rstrip('\r\n')
+            )
+            if m_hdr:
+                s_tok, ws_tok, tag_tok, rest_tok = m_hdr.groups()
+                old_pref = f'{s_tok}_{name_var}_{src_ofs}_'
+                if tag_tok.startswith(old_pref):
+                    tag_tok = (
+                        f'{s_tok}_{name_var}_{dst_ofs}_'
+                        + tag_tok[len(old_pref) :]
+                    )
+                else:
+                    tag_tok = tag_tok.replace(
+                        f'_{src_ofs}_', f'_{dst_ofs}_', 1
+                    )
+                new_first_line = f'{s_tok}{ws_tok}{tag_tok}{rest_tok}\n'
+            else:
+                new_first_line = first_line
+        else:
+            new_first_line = first_line
+
+        kept_blocks.append(new_first_line + ''.join(coord_lines))
+
+    if not kept_blocks:
+        return False
+
+    dst_ctl = os.path.join(control_dir, f'{dst_ofs}_{name_var}_station.ctl')
+    with open(dst_ctl, 'w', encoding='utf-8') as fh:
+        fh.writelines(header_lines)
+        fh.writelines(kept_blocks)
+    cache_manifest.record_artifact(dst_ctl, dst_sig, control_dir, logger)
+
+    if src_ofs == dst_ofs:
+        logger.info(
+            'Re-stamped %d existing %s (%s) observation file(s) and station.ctl '
+            'for %s (%s); skipping duplicate retrieval.',
+            shared_count,
+            variable,
+            name_var,
+            dst_ofs.upper(),
+            dst_filetype,
+        )
+    else:
+        logger.info(
+            'Cloned %d %s (%s) observation file(s) and station.ctl from %s to '
+            '%s (%s); skipping duplicate retrieval.',
+            shared_count,
+            variable,
+            name_var,
+            src_ofs.upper(),
+            dst_ofs.upper(),
+            dst_filetype,
+        )
+    return True
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+def _prepare_shared_observations(
+    dst_ofs,
+    dst_filetype,
+    donor_records,
+    args,
+    dir_params,
+    logger,
+    overlap_ids=None,
+):
+    """Seed dst_ofs observations from already-available OFS donors and return active var list."""
+    raw_vars = _normalize_token_list(args.var_selection)
+    requested_vars = _supported_vars_for_ofs(dst_ofs, raw_vars)
+    dropped_unsupported = [v for v in raw_vars if v not in requested_vars]
+    if dropped_unsupported:
+        logger.info(
+            'Gating %s (%s) to supported variable(s) %s (skipping unsupported: %s).',
+            dst_ofs.upper(),
+            dst_filetype,
+            requested_vars or 'none',
+            ', '.join(dropped_unsupported),
+        )
+    if not donor_records or not requested_vars:
+        return requested_vars
+
+    whichcasts = _normalize_token_list(args.whichcasts)
+    control_dir = os.path.join(
+        args.home_path, dir_params.get('control_files_dir', 'control_files')
+    )
+    obs_dir = os.path.join(
+        args.home_path,
+        dir_params.get('data_dir', 'data'),
+        dir_params.get('observations_dir', 'observations'),
+        dir_params.get('1d_station_dir', '1d_station'),
+    )
+
+    # Prefer same-OFS donor first (stations <-> fields), using most recent stamp per OFS
+    ordered_donors = sorted(
+        reversed(donor_records),
+        key=lambda rec: 0 if rec['ofs'] == dst_ofs else 1,
+    )
+
+    confirmed_empty = set()
+    for variable in requested_vars:
+        cloned = False
+        for donor in ordered_donors:
+            if not _can_share_variable_obs(
+                donor['ofs'], dst_ofs, variable, args.datum, whichcasts
+            ):
+                continue
+            if _clone_variable_obs_from_donor(
+                donor['ofs'],
+                donor['filetype'],
+                dst_ofs,
+                dst_filetype,
+                variable,
+                args,
+                control_dir,
+                obs_dir,
+                logger,
+                overlap_ids=overlap_ids,
+            ):
+                cloned = True
+                break
+
+        if not cloned:
+            # If an executed donor already queried this variable on the shared
+            # overlap inventory and found zero stations with data, skip re-querying.
+            for donor in ordered_donors:
+                if (
+                    donor.get('executed')
+                    and variable in donor.get('vars_assessed', ())
+                    and _can_share_variable_obs(
+                        donor['ofs'], dst_ofs, variable, args.datum, whichcasts
+                    )
+                ):
+                    logger.info(
+                        'Skipping %s for %s (%s): %s already found no '
+                        'overlapping observation data in this window.',
+                        variable,
+                        dst_ofs.upper(),
+                        dst_filetype,
+                        donor['ofs'].upper(),
+                    )
+                    confirmed_empty.add(variable)
+                    break
+
+    return [v for v in requested_vars if v not in confirmed_empty]
+
+
+@contextlib.contextmanager
+def _guard_overlap_inventory(overlap_csv, control_dir, guarded_ofses, logger):
+    """Prevent ofs_inventory_stations from replacing overlap CSVs with full-domain rebuilds."""
+    if not overlap_csv or not os.path.isfile(overlap_csv):
+        yield
+        return
+
+    guarded_set = {str(o).strip().lower() for o in guarded_ofses if o}
+    overlap_ids = _read_inventory_ids(overlap_csv)
+    patched = []
+
+    target_mod_names = (
+        'ofs_skill.obs_retrieval.ofs_inventory_stations',
+        'ofs_skill.obs_retrieval.write_obs_ctlfile',
+        'ofs_inventory_stations',
+        'write_obs_ctlfile',
+    )
+    for mod_name in target_mod_names:
+        mod = sys.modules.get(mod_name)
+        if mod is None and mod_name.startswith('ofs_skill.'):
+            with contextlib.suppress(ImportError):
+                __import__(mod_name)
+                mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, 'ofs_inventory_stations'):
+            patched.append((mod, getattr(mod, 'ofs_inventory_stations')))
+
+    def _make_guarded_fn(orig_fn):
+        def _guarded_ofs_inventory_stations(
+            ofs,
+            start_date,
+            end_date,
+            path,
+            stationowner,
+            log_arg=None,
+            config_file=None,
+        ):
+            ofs_clean = str(ofs or '').strip().lower()
+            if ofs_clean not in guarded_set:
+                return orig_fn(
+                    ofs,
+                    start_date,
+                    end_date,
+                    path,
+                    stationowner,
+                    log_arg,
+                    config_file=config_file,
+                )
+            active_log = log_arg or logger
+            target_csv = os.path.join(
+                control_dir, f'inventory_all_{ofs_clean}.csv'
+            )
+            os.makedirs(control_dir, exist_ok=True)
+            shutil.copy2(overlap_csv, target_csv)
+            if active_log is not None:
+                active_log.info(
+                    'Preserved shared overlap inventory for %s at %s '
+                    '(blocked full-domain inventory rebuild).',
+                    ofs_clean.upper(),
+                    target_csv,
+                )
+            return pd.read_csv(target_csv)
+
+        return _guarded_ofs_inventory_stations
+
+    try:
+        for mod, orig_fn in patched:
+            setattr(mod, 'ofs_inventory_stations', _make_guarded_fn(orig_fn))
+        yield
+    finally:
+        for mod, orig_fn in patched:
+            setattr(mod, 'ofs_inventory_stations', orig_fn)
+        if overlap_ids is not None and control_dir and os.path.isdir(control_dir):
+            for ofs_clean in guarded_set:
+                target_csv = os.path.join(
+                    control_dir, f'inventory_all_{ofs_clean}.csv'
+                )
+                if _read_inventory_ids(target_csv) != overlap_ids:
+                    shutil.copy2(overlap_csv, target_csv)
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments
+def run_skill_assessment(
+    ofs_name,
+    filetype,
+    args,
+    logger,
+    create_1dplot,
+    var_selection=None,
+    overlap_csv=None,
+    control_dir=None,
+):
     """Configure and run create_1dplot for a given OFS."""
     logger.info(
         '--- Running 1D Plot Assessment for %s (%s) ---',
@@ -5206,18 +5848,44 @@ def run_skill_assessment(ofs_name, filetype, args, logger, create_1dplot):
     prop.stationowner = args.station_owner
     prop.horizonskill = False
     prop.forecast_hr = 'now'
-    prop.var_list = args.var_selection
+    raw_sel = (
+        list(var_selection)
+        if isinstance(var_selection, list | tuple)
+        else _normalize_token_list(var_selection or args.var_selection)
+    )
+    gated_sel = _supported_vars_for_ofs(prop.ofs, raw_sel)
+    if not gated_sel:
+        logger.info(
+            'Skipping 1D Plot Assessment for %s (%s): no supported variables in selection.',
+            ofs_name.upper(),
+            filetype,
+        )
+        return
+    prop.var_list = ','.join(gated_sel)
     prop.currents_bins_csv = getattr(args, 'currents_bins_csv', None)
     prop.aux_vars = ''
     prop.filecheck = False
     prop.config_file = args.config
     prop.user_input_location = False
 
-    create_1dplot(prop, logger)
+    resolved_ctl_dir = control_dir or os.path.join(
+        args.home_path, 'control_files'
+    )
+    with _guard_overlap_inventory(
+        overlap_csv, resolved_ctl_dir, [prop.ofs], logger
+    ):
+        create_1dplot(prop, logger)
 
 
 def _missing_1d_outputs_reason(ofs_name, filetype, overlap_csv, args, dir_params):
     """Return None if required 1D outputs exist for (ofs_name, filetype), else why not."""
+    variables = _supported_vars_for_ofs(
+        ofs_name,
+        [v.strip().lower() for v in args.var_selection.split(',') if v.strip()],
+    )
+    if not variables:
+        return None
+
     data_dir = dir_params.get('data_dir', 'data')
     skill_dir = dir_params.get('skill_dir', 'skill')
     stats_dir = os.path.join(
@@ -5264,9 +5932,6 @@ def _missing_1d_outputs_reason(ofs_name, filetype, overlap_csv, args, dir_params
             )
 
     casts = [c.strip().lower() for c in args.whichcasts.split(',') if c.strip()]
-    variables = [
-        v.strip().lower() for v in args.var_selection.split(',') if v.strip()
-    ]
 
     if 'type' in df_stats.columns:
         present_casts = set(df_stats['type'].astype(str))
@@ -5276,18 +5941,35 @@ def _missing_1d_outputs_reason(ofs_name, filetype, overlap_csv, args, dir_params
                 return f"cast '{cast}' missing from skill_{ofs_name}_all_{filetype}.csv"
 
     overlap_df = None
+    overlap_ids_set = None
     if overlap_csv and os.path.isfile(overlap_csv) and os.path.getsize(overlap_csv) > 0:
         try:
             overlap_df = pd.read_csv(overlap_csv, dtype={'ID': str, 'Unnamed: 0': str})
+            st_col_ov = (
+                'ID' if 'ID' in overlap_df.columns else overlap_df.columns[0]
+            )
+            overlap_ids_set = set(
+                overlap_df[st_col_ov].dropna().astype(str).str.strip()
+            )
         except (OSError, ValueError, pd.errors.EmptyDataError):
             overlap_df = None
+            overlap_ids_set = None
+
+    if overlap_ids_set is not None and 'ID' in df_stats.columns:
+        has_overlap_stat = any(
+            _station_in_overlap(sid, overlap_ids_set)
+            for sid in df_stats['ID'].dropna().astype(str)
+        )
+        if not has_overlap_stat:
+            return (
+                f'no overlapping stations found in skill_{ofs_name}_all_{filetype}.csv'
+            )
 
     found_any_pair = False
     for var in variables:
-        if ofs_name == 'stofs_2d_glo' and var != 'water_level':
-            continue
         short_var = _VAR_MAP.get(var, var)
 
+        expected_set = None
         if overlap_df is not None:
             st_col = (
                 'ID' if 'ID' in overlap_df.columns else overlap_df.columns[0]
@@ -5298,14 +5980,23 @@ def _missing_1d_outputs_reason(ofs_name, filetype, overlap_csv, args, dir_params
             )
             if not expected_ids:
                 continue
+            expected_set = set(expected_ids)
 
         var_pairs = []
         for cast in casts:
-            pattern = os.path.join(
-                pair_dir,
-                f'{ofs_name}_{short_var}_*_{cast}_{filetype}_pair.int',
-            )
-            var_pairs.extend(glob.glob(pattern))
+            if expected_set is not None:
+                for st_id in expected_set:
+                    pattern = os.path.join(
+                        pair_dir,
+                        f'{ofs_name}_{short_var}_{st_id}_*_{cast}_{filetype}_pair.int',
+                    )
+                    var_pairs.extend(glob.glob(pattern))
+            else:
+                pattern = os.path.join(
+                    pair_dir,
+                    f'{ofs_name}_{short_var}_*_{cast}_{filetype}_pair.int',
+                )
+                var_pairs.extend(glob.glob(pattern))
 
         if var_pairs:
             found_any_pair = True
@@ -5467,17 +6158,103 @@ def setup_overlap_inventories(
         'Setting %s inventory file(s) to overlapping stations only...',
         ', '.join(target_ofses),
     )
+    data_dir = dir_params.get('data_dir', 'data')
+    skill_dir = dir_params.get('skill_dir', 'skill')
+    stats_dir = os.path.join(
+        args.home_path, data_dir, skill_dir, dir_params.get('stats_dir', 'stats')
+    )
+    overlap_ids = _read_inventory_ids(overlap_csv)
+    forget_fn = getattr(cache_manifest, 'forget_artifact', None)
+
     for ofs in target_ofses:
         target_csv = os.path.join(control_dir, f'inventory_all_{ofs}.csv')
+        prev_ids = _read_inventory_ids(target_csv)
         shutil.copy2(overlap_csv, target_csv)
-        overlap_sig = cache_manifest.inventory_signature(
-            ofs, args.start_date, args.end_date, args.station_owner.split(',')
-        )
+        overlap_sig = _build_inventory_signature(ofs, args)
         cache_manifest.record_artifact(
-            target_csv, overlap_sig, args.home_path, logger
+            target_csv, overlap_sig, control_dir, logger
         )
 
-    data_dir = dir_params.get('data_dir', 'data')
+        inv_changed = overlap_ids is not None and prev_ids != overlap_ids
+
+        # Purge cached .ctl files if the inventory station set changed OR if an
+        # existing station.ctl holds any station outside overlap_ids.
+        if overlap_ids is not None:
+            for short_v in ('wl', 'temp', 'salt', 'cu'):
+                st_ctl = os.path.join(control_dir, f'{ofs}_{short_v}_station.ctl')
+                ctl_has_foreign = False
+                if not inv_changed and os.path.isfile(st_ctl) and os.path.getsize(st_ctl) > 0:
+                    try:
+                        _, ctl_entries = _parse_station_ctl_blocks(st_ctl)
+                        ctl_has_foreign = any(
+                            not _station_in_overlap(sid_c, overlap_ids)
+                            for sid_c, _, _ in ctl_entries
+                        )
+                    except OSError:
+                        ctl_has_foreign = True
+
+                var_long = {
+                    'wl': 'water_level',
+                    'temp': 'water_temperature',
+                    'salt': 'salinity',
+                    'cu': 'currents',
+                }[short_v]
+                unsupported_ctl = not _ofs_supports_variable(ofs, var_long)
+
+                if inv_changed or ctl_has_foreign or unsupported_ctl:
+                    for ctl_suffix in (
+                        f'{ofs}_{short_v}_station.ctl',
+                        f'{ofs}_{short_v}_model.ctl',
+                        f'{ofs}_{short_v}_model_station.ctl',
+                    ):
+                        ctl_p = os.path.join(control_dir, ctl_suffix)
+                        if os.path.isfile(ctl_p):
+                            try:
+                                os.remove(ctl_p)
+                                if callable(forget_fn):
+                                    forget_fn(ctl_p, control_dir, logger)
+                                logger.info(
+                                    'Removed non-overlap cached control file: %s',
+                                    ctl_p,
+                                )
+                            except OSError as err:
+                                logger.debug(
+                                    'Could not remove stale ctl %s: %s', ctl_p, err
+                                )
+
+            # Purge stale skill_{ofs}_*.csv tables containing stations outside
+            # overlap_ids so create_1dplot.combine_files_by_pattern cannot sweep
+            # old full-domain rows back into skill_{ofs}_all_{filetype}.csv.
+            for s_dir in (stats_dir, args.home_path):
+                if not os.path.isdir(s_dir):
+                    continue
+                for fname in os.listdir(s_dir):
+                    if not _is_ofs_skill_csv(fname, ofs):
+                        continue
+                    fpath = os.path.join(s_dir, fname)
+                    remove_csv = inv_changed
+                    if not remove_csv:
+                        try:
+                            df_sk = pd.read_csv(fpath, usecols=['ID'], dtype={'ID': str})
+                            remove_csv = any(
+                                not _station_in_overlap(sid_s, overlap_ids)
+                                for sid_s in df_sk['ID'].dropna()
+                            )
+                        except (OSError, ValueError, pd.errors.EmptyDataError):
+                            remove_csv = False
+                    if remove_csv:
+                        try:
+                            os.remove(fpath)
+                            logger.info(
+                                'Removed stale non-overlap skill table: %s',
+                                fpath,
+                            )
+                        except OSError as err:
+                            logger.debug(
+                                'Could not remove stale skill CSV %s: %s',
+                                fpath,
+                                err,
+                            )
     inventory_dir = dir_params.get('inventory_dir', 'inventory')
 
     cache_dirs = [
@@ -5504,9 +6281,7 @@ def setup_overlap_inventories(
                     )
 
     for ofs in target_ofses:
-        sig = cache_manifest.inventory_signature(
-            ofs, args.start_date, args.end_date, args.station_owner.split(',')
-        )
+        sig = _build_inventory_signature(ofs, args)
         for c_dir in cache_dirs:
             for ext in ['.pkl', '.parquet', '.json']:
                 cached_file = os.path.join(c_dir, f'{sig}{ext}')
@@ -5598,6 +6373,25 @@ def main(args):
     else:
         runs_to_execute = list(all_model_pairs)
 
+    req_vars_main = _normalize_token_list(args.var_selection)
+    runs_to_execute = [
+        (ofs_name, f_type)
+        for ofs_name, f_type in runs_to_execute
+        if _supported_vars_for_ofs(ofs_name, req_vars_main)
+    ]
+
+    if not runs_to_execute and (
+        not os.path.isfile(overlap_csv) or os.path.getsize(overlap_csv) == 0
+    ):
+        logger.info('=== Computing Shapefile Intersection ===')
+        _run_shapefile_intersection(
+            get_shapefile_intersection,
+            overlap_shps,
+            args,
+            dir_params,
+            logger,
+        )
+
     if runs_to_execute:
         logger.info('=== Pre-checking Model Files ===')
         for ofs_name, f_type in runs_to_execute:
@@ -5634,9 +6428,64 @@ def main(args):
             overlap_shps, args, dir_params, logger, target_ofses=target_ofses
         )
 
+        # Seed donor pool from any -skip models (per-station overlap & freshness
+        # are verified before cloning).
+        overlap_ids_now = _read_inventory_ids(overlap_csv)
+        donor_records = []
+        if args.skip_1d_runs:
+            executed_set = set(runs_to_execute)
+            for ofs_name, f_type in all_model_pairs:
+                if (ofs_name, f_type) in executed_set:
+                    continue
+                if not _supported_vars_for_ofs(ofs_name, req_vars_main):
+                    continue
+                donor_records.append(
+                    {
+                        'ofs': ofs_name,
+                        'filetype': f_type,
+                        'executed': False,
+                        'vars_assessed': (),
+                    }
+                )
+
         logger.info('=== Running Assessment on Overlapping Stations ===')
         for ofs_name, f_type in runs_to_execute:
-            run_skill_assessment(ofs_name, f_type, args, logger, create_1dplot)
+            supported_for_ofs = _supported_vars_for_ofs(ofs_name, req_vars_main)
+            effective_vars = _prepare_shared_observations(
+                ofs_name,
+                f_type,
+                donor_records,
+                args,
+                dir_params,
+                logger,
+                overlap_ids=overlap_ids_now,
+            )
+            if effective_vars:
+                run_skill_assessment(
+                    ofs_name,
+                    f_type,
+                    args,
+                    logger,
+                    create_1dplot,
+                    var_selection=effective_vars,
+                    overlap_csv=overlap_csv,
+                    control_dir=control_dir,
+                )
+            else:
+                logger.info(
+                    'Skipping 1D Plot Assessment for %s (%s): no variables '
+                    'with available overlapping observations remain.',
+                    ofs_name.upper(),
+                    f_type,
+                )
+            donor_records.append(
+                {
+                    'ofs': ofs_name,
+                    'filetype': f_type,
+                    'executed': True,
+                    'vars_assessed': tuple(supported_for_ofs),
+                }
+            )
 
     logger.info('=== Generating Data Comparisons ===')
     generate_comparisons(
