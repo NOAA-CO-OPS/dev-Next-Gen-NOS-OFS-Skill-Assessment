@@ -10,6 +10,7 @@ Provides functionality for:
 - Model file validation
 - File listing and discovery
 - Model data intake and lazy loading
+- Model configuration change catalog
 """
 
 # Core classes (most commonly used)
@@ -28,7 +29,13 @@ from ofs_skill.model_processing.get_datum_offset import (
 )
 
 # Forecast cycle management
-from ofs_skill.model_processing.get_fcst_cycle import get_fcst_dates, get_fcst_hours, get_s3_bucket
+from ofs_skill.model_processing.get_fcst_cycle import (
+    forecast_b_max_lead_hours,
+    get_fcst_dates,
+    get_fcst_hours,
+    get_s3_bucket,
+    nowcast_period_hours,
+)
 
 # Model node extraction
 from ofs_skill.model_processing.get_node_ofs import get_node_ofs
@@ -57,6 +64,20 @@ from ofs_skill.model_processing.list_of_files import (
     dates_range,
     list_of_dir,
     list_of_files,
+)
+
+# Model configuration change catalog
+from ofs_skill.model_processing.model_config_changes import (
+    CATALOG_FILENAME,
+    CHANGE_TYPES,
+    ConfigChange,
+    ModelConfigCatalogError,
+    catalog_path,
+    check_window_start,
+    find_config_changes_in_window,
+    load_model_config_changes,
+    suggest_passing_windows,
+    validate_assessment_window,
 )
 from ofs_skill.model_processing.model_format_properties import ModelFormatProperties
 from ofs_skill.model_processing.model_properties import ModelProperties
@@ -87,6 +108,8 @@ __all__ = [
     # Forecast cycle
     'get_fcst_dates',
     'get_fcst_hours',
+    'nowcast_period_hours',
+    'forecast_b_max_lead_hours',
     'do_horizon_skill',
     # Model node extraction
     'get_node_ofs',
@@ -112,6 +135,17 @@ __all__ = [
     'roms_nodes',
     'is_number',
     'validate_secofs_local_vdatum',
+    # Model configuration change catalog
+    'CATALOG_FILENAME',
+    'CHANGE_TYPES',
+    'ConfigChange',
+    'ModelConfigCatalogError',
+    'catalog_path',
+    'load_model_config_changes',
+    'check_window_start',
+    'find_config_changes_in_window',
+    'suggest_passing_windows',
+    'validate_assessment_window',
     # Model intake
     'intake_model',
     'fix_roms_uv',

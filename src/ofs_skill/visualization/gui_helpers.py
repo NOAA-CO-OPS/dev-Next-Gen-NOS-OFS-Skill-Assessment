@@ -404,6 +404,7 @@ class GuiParams:
     # produces rather than tripping over a missing attribute.
     Continue_Run: bool = False
     Continue_Overlap: float = 24.0
+    Ignore_Model_Config_Change_Dates: bool = False
     config: str | None = None
 
 

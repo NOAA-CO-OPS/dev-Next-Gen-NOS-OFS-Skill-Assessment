@@ -36,7 +36,12 @@ from botocore import UNSIGNED
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from ofs_skill.model_processing.get_fcst_cycle import get_fcst_hours, get_s3_bucket
+from ofs_skill.model_processing.get_fcst_cycle import (
+    forecast_b_max_lead_hours,
+    get_fcst_hours,
+    get_s3_bucket,
+    nowcast_period_hours,
+)
 from ofs_skill.obs_retrieval import utils
 
 
@@ -496,10 +501,7 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
                 if prop.whichcast == 'nowcast':
                     # Nowcast uses n001, n002, etc.
                     cast_prefix = 'n'
-                    if prop.ofs == 'wcofs':
-                        max_hours = int(24/len(fcstcycles))
-                    else:
-                        max_hours = int(24/len(fcstcycles))
+                    max_hours = nowcast_period_hours(prop.ofs)
                     hrstrings = [str(h).zfill(3) for h in range(d_t, max_hours + 1, d_t)]
                 elif prop.whichcast == 'forecast_a':
                     # Forecast_a uses f001, f002, etc. up to forecast length
@@ -508,10 +510,7 @@ def construct_expected_files(prop: Any, dir_path: str, logger: Logger) -> list[s
                 elif prop.whichcast == 'forecast_b':
                     # Forecast_b uses f001-f006 (or f001-f024 for WCOFS)
                     cast_prefix = 'f'
-                    if prop.ofs == 'wcofs':
-                        max_hours = 24
-                    else:
-                        max_hours = 6
+                    max_hours = forecast_b_max_lead_hours(prop.ofs)
                     hrstrings = [str(h).zfill(3) for h in range(d_t, max_hours + 1, d_t)]
                 else:
                     cast_prefix = 'n'
@@ -1173,13 +1172,8 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                                              (prop.enddate[:-2], '%Y%m%d'))
                                         and checkstr[0:3] != '000'
                                         ):
-                                        if (prop.ofs == 'wcofs'
-                                            and int(checkstr[0:3]) >= 1
-                                            and int(checkstr[0:3]) < 25):
-                                            hr_cyc_day.append(checkstr)
-                                            files.append(af_name)
-                                        elif (int(checkstr[0:3]) >= 1
-                                              and int(checkstr[0:3]) < 7):
+                                        if (1 <= int(checkstr[0:3])
+                                                <= forecast_b_max_lead_hours(prop.ofs)):
                                             hr_cyc_day.append(checkstr)
                                             files.append(af_name)
                             elif ('stations.f' in af_name and
@@ -1213,13 +1207,8 @@ def list_of_files(prop: Any, dir_list: list[str], logger: Logger) -> list[str]:
                                              (prop.enddate[:-2], '%Y%m%d'))
                                         and checkstr[0:3] != '000'
                                         ):
-                                        if (prop.ofs == 'wcofs'
-                                            and int(checkstr[0:3]) >= 1
-                                            and int(checkstr[0:3]) < 25):
-                                            hr_cyc_day.append(checkstr)
-                                            files.append(af_name)
-                                        elif (int(checkstr[0:3]) >= 1
-                                              and int(checkstr[0:3]) < 7):
+                                        if (1 <= int(checkstr[0:3])
+                                                <= forecast_b_max_lead_hours(prop.ofs)):
                                             hr_cyc_day.append(checkstr)
                                             files.append(af_name)
                             elif ('stations.f' in af_name and

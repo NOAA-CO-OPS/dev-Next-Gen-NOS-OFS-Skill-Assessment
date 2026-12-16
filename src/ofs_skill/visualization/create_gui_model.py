@@ -298,6 +298,21 @@ def create_gui_model(runner=None):
     ttk.Checkbutton(adv_frame, text='Enabled', variable=user_input_var).grid(
         row=0, column=1, sticky='w', padx=padx, pady=pady)
 
+    # Model configuration change check, --Ignore_Model_Config_Change_Dates
+    ignore_config_changes_var = tk.BooleanVar(value=False)
+    form_label(
+        adv_frame, theme, 'Model configuration change check',
+        help_text='Do not stop the run when the assessment window spans a model '
+                  'configuration change listed in conf/model_config_changes.csv; '
+                  'the changes are still logged as warnings. Required for '
+                  'hindcast runs (e.g. all LOOFS2 runs), which the check '
+                  'does not yet support.',
+    ).grid(row=1, column=0, sticky='w', padx=padx, pady=pady)
+    ttk.Checkbutton(
+        adv_frame, text='Ignore model configuration change dates',
+        variable=ignore_config_changes_var,
+    ).grid(row=1, column=1, sticky='w', padx=padx, pady=pady)
+
     apply_gui_session(
         directory_var=directory_path_var,
         config_var=config_path_var,
@@ -321,7 +336,8 @@ def create_gui_model(runner=None):
     params = SimpleNamespace(
         OFS=None, Path=None, StartDate_full=None, EndDate_full=None,
         Datum=None, Whichcasts=None, OFS_Filetype=None, Forecast_Hr=None,
-        Var_Selection=None, Horizon_Skill=None, UserInput=None, config=None,
+        Var_Selection=None, Horizon_Skill=None, UserInput=None,
+        Ignore_Model_Config_Change_Dates=False, config=None,
     )
 
     def _format_summary_rows():
@@ -340,6 +356,8 @@ def create_gui_model(runner=None):
              if params.Var_Selection else '\u2014'),
             ('All forecast horizons', 'Yes' if params.Horizon_Skill else 'No'),
             ('User-input location', 'Yes' if params.UserInput else 'No'),
+            ('Ignore model config change dates',
+             'Yes' if params.Ignore_Model_Config_Change_Dates else 'No'),
         ]
 
     def _persist_before_run():
@@ -375,6 +393,7 @@ def create_gui_model(runner=None):
         var_salt.set('salinity')
         var_cu.set('currents')
         user_input_var.set(False)
+        ignore_config_changes_var.set(False)
         validation.clear_invalid()
         validation.reset_dates_touched()
 
@@ -432,6 +451,7 @@ def create_gui_model(runner=None):
         params.Var_Selection = variables
         params.Horizon_Skill = horizon_var.get()
         params.UserInput = user_input_var.get()
+        params.Ignore_Model_Config_Change_Dates = ignore_config_changes_var.get()
         params.config = config_path_var.get().strip() or None
         if not show_summary_confirmation(
             root, theme,

@@ -36,6 +36,7 @@ from ofs_skill.model_processing.indexing import ADCIRC_FILL_VALUE
 from ofs_skill.model_processing.intake_scisa import intake_model
 from ofs_skill.model_processing.list_of_files import list_of_dir
 from ofs_skill.model_processing.list_of_files import list_of_files as list_of_files_func
+from ofs_skill.model_processing.model_config_changes import validate_assessment_window
 from ofs_skill.model_processing.model_format_properties import ModelFormatProperties
 from ofs_skill.model_processing.model_source import get_model_source
 from ofs_skill.model_processing.write_ofs_ctlfile import write_ofs_ctlfile
@@ -1758,6 +1759,14 @@ def parameter_validation(prop, dir_params, logger):
                         vdatums.close()
         elif 'stofs' in prop.ofs:
             logger.info('STOFS models convert dynamically; no grid vdatum file required.')
+
+    # Model configuration change preflight. create_1dplot runs it once for
+    # the whole run and sets model_config_change_check_done, so it runs
+    # here only when get_node_ofs is the entry point.
+    if not getattr(prop, 'model_config_change_check_done', False):
+        validate_assessment_window(
+            prop, logger,
+            ignore_dates=getattr(prop, 'ignore_model_config_change_dates', False))
 
 def read_custom_filenames(filepath):
     """Read a custom model-file list, one path/URL per line.
