@@ -117,6 +117,11 @@ class ModelProperties:
         self.filepath: Any = ''
         self.continue_run: Any = False
         self.continue_overlap_hours: Any = 24.0
+        self.qaqc: Any = None
+        self.qaqc_config: Any = None
+        self.qaqc_reject_suspect: Any = None
+        self.qaqc_write_audit: Any = None
+        self.qaqc_write_summary: Any = None
 
         # Path attributes
         self.control_files_path: str = ''

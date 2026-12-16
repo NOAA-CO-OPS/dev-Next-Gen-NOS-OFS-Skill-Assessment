@@ -318,3 +318,25 @@ ctl_availability_probe=True
 # incorrect results downstream)
 # False = safely deletes and regenerates stale control files (default)
 keep_stale_artifacts=False
+
+[qaqc]
+# -----------------------------------------------------------------------
+# IOOS QARTOD Observation Quality Control (ioos_qc)
+#
+# Disabled by default. Enable globally here (qaqc_enabled=True) or per
+# run on the CLI with -qc / --qaqc (or override with --no-qaqc).
+# -----------------------------------------------------------------------
+qaqc_enabled=False
+qaqc_config_file=conf/qartod_qc.yml
+qaqc_reject_suspect=False
+qaqc_failed_action=drop
+qaqc_max_gap_sec=3600
+
+# Write a per-run station-level QARTOD summary CSV to control_files/
+# (qartod_summary_{ofs}.csv) whenever QA/QC is enabled.
+qaqc_write_summary=True
+
+# Write an optional per-timestamp rejected-points audit CSV to
+# control_files/ (qartod_rejected_{ofs}.csv). Off by default to avoid
+# large CSVs on multi-month runs; enable here or pass --qaqc-audit-csv.
+qaqc_write_audit=False

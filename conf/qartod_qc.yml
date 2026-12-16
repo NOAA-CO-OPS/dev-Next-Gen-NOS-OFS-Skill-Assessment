@@ -1,0 +1,148 @@
+# IOOS QARTOD configuration for ofs-skill 1D station observations.
+# Consumed by ioos_qc.config.Config via ofs_skill.obs_retrieval.qaqc.
+# Units:
+#   water_level:       meters (post-datum-shift)
+#   water_temperature: degrees Celsius
+#   salinity:          PSU (PSS-78)
+#   current_speed/u/v: m/s
+#   current_direction: degrees clockwise from true North [0, 360]
+#   flat_line_test:    thresholds in elapsed seconds; tolerance in obs units
+#   rate_of_change:    threshold / fail_threshold in obs units per second
+
+contexts:
+  - region: null
+    window:
+      starting: null
+      ending: null
+    streams:
+      water_level:
+        qartod:
+          location_test:
+            bbox: [-180.0, -90.0, 180.0, 90.0]
+          gross_range_test:
+            fail_span: [-15.0, 20.0]
+            suspect_span: [-5.0, 8.0]
+          climatology_test:
+            config:
+              - tspan: [1, 12]
+                vspan: [-4.0, 6.0]
+                period: month
+          spike_test:
+            suspect_threshold: 0.15
+            fail_threshold: 0.30
+            method: differential
+          rate_of_change_test:
+            # 0.50 m per 6-min (360 s) step -> SUSPECT (3) only per WL Test 7
+            threshold: 0.001389
+          flat_line_test:
+            # 3 and 5 steps at 6-min cadence (auto-scaled up for coarser gauges)
+            suspect_threshold: 1080
+            fail_threshold: 1800
+            tolerance: 0.001
+
+      water_temperature:
+        qartod:
+          location_test:
+            bbox: [-180.0, -90.0, 180.0, 90.0]
+          gross_range_test:
+            fail_span: [-2.5, 40.0]
+            suspect_span: [-2.0, 36.0]
+          climatology_test:
+            config:
+              - tspan: [1, 3]
+                vspan: [-2.0, 30.0]
+                period: month
+              - tspan: [4, 6]
+                vspan: [-1.0, 33.0]
+                period: month
+              - tspan: [7, 9]
+                vspan: [2.0, 35.0]
+                period: month
+              - tspan: [10, 12]
+                vspan: [-1.5, 32.0]
+                period: month
+          spike_test:
+            suspect_threshold: 2.0
+            fail_threshold: 5.0
+            method: differential
+          rate_of_change_test:
+            # 2.0 deg C per 6-min (360 s) step -> SUSPECT (3) only per TS Test 7
+            threshold: 0.005556
+          flat_line_test:
+            suspect_threshold: 2160
+            fail_threshold: 3600
+            tolerance: 0.0001
+
+      salinity:
+        qartod:
+          location_test:
+            bbox: [-180.0, -90.0, 180.0, 90.0]
+          gross_range_test:
+            fail_span: [0.0, 42.0]
+            suspect_span: [0.0, 38.0]
+          climatology_test:
+            config:
+              - tspan: [1, 12]
+                vspan: [0.0, 38.0]
+                period: month
+          spike_test:
+            suspect_threshold: 2.0
+            fail_threshold: 5.0
+            method: differential
+          rate_of_change_test:
+            # 3.0 PSU per 6-min (360 s) step -> SUSPECT (3) only per TS Test 7
+            threshold: 0.008333
+          flat_line_test:
+            suspect_threshold: 2160
+            fail_threshold: 3600
+            tolerance: 0.0001
+
+      current_speed:
+        qartod:
+          location_test:
+            bbox: [-180.0, -90.0, 180.0, 90.0]
+          gross_range_test:
+            # Currents Test 10: 250 cm/s (2.5 m/s) suspect, 5.0 m/s fail
+            fail_span: [0.0, 5.0]
+            suspect_span: [0.0, 2.5]
+          flat_line_test:
+            # Currents Test 17: 3 and 5 steps at 6-min cadence
+            suspect_threshold: 1080
+            fail_threshold: 1800
+            tolerance: 0.0001
+
+      current_direction:
+        qartod:
+          gross_range_test:
+            # Currents Test 11: [0.00, 360.00] degrees
+            fail_span: [0.0, 360.0]
+
+      current_u:
+        qartod:
+          gross_range_test:
+            # Currents Test 12: HVELMAXX
+            fail_span: [-5.0, 5.0]
+            suspect_span: [-2.5, 2.5]
+          spike_test:
+            # Currents Test 16: 50 cm/s suspect, 100 cm/s fail
+            suspect_threshold: 0.50
+            fail_threshold: 1.00
+            method: differential
+          rate_of_change_test:
+            # Currents Test 15: 0.50 m/s and 1.00 m/s per 6-min (360 s) step
+            threshold: 0.001389
+            fail_threshold: 0.002778
+
+      current_v:
+        qartod:
+          gross_range_test:
+            # Currents Test 12: HVELMAXY
+            fail_span: [-5.0, 5.0]
+            suspect_span: [-2.5, 2.5]
+          spike_test:
+            suspect_threshold: 0.50
+            fail_threshold: 1.00
+            method: differential
+          rate_of_change_test:
+            threshold: 0.001389
+            fail_threshold: 0.002778

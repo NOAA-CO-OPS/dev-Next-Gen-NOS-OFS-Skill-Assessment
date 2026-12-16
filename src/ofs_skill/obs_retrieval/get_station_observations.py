@@ -110,6 +110,14 @@ from ofs_skill.obs_retrieval import (
 from ofs_skill.obs_retrieval.currents_bins_override import (
     split_virtual_currents_id,
 )
+from ofs_skill.obs_retrieval.qaqc import (
+    QartodReportCollector,
+    _sentinel_audit_rows,
+    apply_qartod_qc,
+    qaqc_signature_extra,
+    resolve_qaqc_config,
+    strip_fill_sentinels_with_audit,
+)
 from ofs_skill.obs_retrieval.retrieve_chs_station import retrieve_chs_station
 from ofs_skill.obs_retrieval.retrieve_ndbc_station import retrieve_ndbc_station
 from ofs_skill.obs_retrieval.retrieve_t_and_c_station import (
@@ -350,29 +358,83 @@ def _apply_datum_shift(
     return timeseries
 
 
-def _format_timeseries(timeseries, variable, start_date_full, end_date_full):
+def _format_timeseries(
+    timeseries,
+    variable,
+    start_date_full,
+    end_date_full,
+    station_id='',
+    source='',
+    ofs='',
+    station_metadata=None,
+    logger=None,
+    qaqc_cfg=None,
+    report_collector=None,
+    sentinel_dropped_df=None,
+):
     """Dispatch timeseries formatting based on variable type.
 
-    Parameters
-    ----------
-    timeseries : pd.DataFrame
-        The observation timeseries to format.
-    variable : str
-        Variable name (water_level, water_temperature, salinity, currents).
-    start_date_full : str
-        Full start date string (YYYYMMDD-HH:MM:SS).
-    end_date_full : str
-        Full end date string (YYYYMMDD-HH:MM:SS).
-
-    Returns
-    -------
-    list
-        Formatted timeseries lines.
+    When ``qaqc_cfg['qaqc_enabled']`` is True, filters observations through
+    ``ioos_qc`` QARTOD tests prior to fixed-width ``.obs`` formatting.
     """
+    if qaqc_cfg and qaqc_cfg.get('qaqc_enabled'):
+        timeseries = apply_qartod_qc(
+            timeseries,
+            variable,
+            station_id=str(station_id),
+            source=str(source),
+            ofs=str(ofs),
+            station_metadata=station_metadata,
+            logger=logger,
+            qaqc_cfg=qaqc_cfg,
+            report_collector=report_collector,
+            sentinel_dropped_df=sentinel_dropped_df,
+        )
+        if timeseries is None or timeseries.empty:
+            return []
     if variable == 'currents':
         return vector(timeseries, start_date_full, end_date_full)
-    else:
-        return scalar(timeseries, start_date_full, end_date_full)
+    return scalar(timeseries, start_date_full, end_date_full)
+
+
+def _prep_retrieved_timeseries(
+    timeseries, variable, station_id, source, ofs, qaqc_cfg, report_collector,
+):
+    """Strip raw fill sentinels when QA/QC is active, else drop NaN OBS."""
+    if qaqc_cfg and qaqc_cfg.get('qaqc_enabled'):
+        cleaned, sentinel_df = strip_fill_sentinels_with_audit(timeseries, variable)
+        if cleaned is None or cleaned.empty:
+            if report_collector is not None and not sentinel_df.empty:
+                action = str(qaqc_cfg.get('qaqc_failed_action', 'drop'))
+                report_collector.record_station(
+                    variable=variable,
+                    station_id=str(station_id),
+                    source=str(source),
+                    sentinel_dropped=len(sentinel_df),
+                    total_evaluated=0,
+                    n_good=0,
+                    n_suspect=0,
+                    n_fail=0,
+                    n_rejected=0,
+                    reject_suspect=bool(qaqc_cfg.get('qaqc_reject_suspect', False)),
+                    failed_action=action,
+                    config_file=str(qaqc_cfg.get('qaqc_config_file', '')),
+                    audit_rows=(
+                        _sentinel_audit_rows(
+                            sentinel_df,
+                            ofs=ofs,
+                            variable=variable,
+                            station_id=station_id,
+                            source=source,
+                            action=action,
+                        )
+                        if report_collector.write_audit
+                        else None
+                    ),
+                )
+            return None, sentinel_df
+        return cleaned, sentinel_df
+    return timeseries[timeseries['OBS'].notna()], None
 
 
 # Providers whose retrieval is fully pinned by the observation control
@@ -414,7 +476,8 @@ def _fetch_and_format_station(
     station_info, station_metadata, variable, name_var, datum, datum_list,
     start_date, end_date, start_date_full, end_date_full, ofs,
     data_observations_1d_station_path, logger, control_files_path, config_file=None,
-    obs_signature=None, merge_into_existing=False,
+    obs_signature=None, merge_into_existing=False, qaqc_cfg=None,
+    report_collector=None,
 ):
     """Fetch observation data for a single station, format it, and write .obs file.
 
@@ -607,7 +670,12 @@ def _fetch_and_format_station(
                         str(station_id))
                     return None
                 else:
-                    timeseries = timeseries[timeseries['OBS'].notna()]
+                    timeseries, sentinel_df = _prep_retrieved_timeseries(
+                        timeseries, variable, station_id, source, ofs,
+                        qaqc_cfg, report_collector,
+                    )
+                    if timeseries is None:
+                        return None
 
                 if variable == 'water_level':
                     datum_shift = station_metadata[2]
@@ -619,7 +687,11 @@ def _fetch_and_format_station(
                     )
 
                 formatted_series = _format_timeseries(
-                    timeseries, variable, start_date_full, end_date_full
+                    timeseries, variable, start_date_full, end_date_full,
+                    station_id=station_id, source=source, ofs=ofs,
+                    station_metadata=station_metadata, logger=logger,
+                    qaqc_cfg=qaqc_cfg, report_collector=report_collector,
+                    sentinel_dropped_df=sentinel_df,
                 )
             except Exception as e_x:
                 logger.error('Fail when getting COOPS %s data for '
@@ -638,7 +710,12 @@ def _fetch_and_format_station(
                 )
                 if timeseries is None:
                     return None
-                timeseries = timeseries[timeseries['OBS'].notna()]
+                timeseries, sentinel_df = _prep_retrieved_timeseries(
+                    timeseries, variable, station_id, source, ofs,
+                    qaqc_cfg, report_collector,
+                )
+                if timeseries is None:
+                    return None
 
                 if variable == 'water_level':
                     datum_shift = station_metadata[2]
@@ -650,7 +727,11 @@ def _fetch_and_format_station(
                     )
 
                 formatted_series = _format_timeseries(
-                    timeseries, variable, start_date_full, end_date_full
+                    timeseries, variable, start_date_full, end_date_full,
+                    station_id=station_id, source=source, ofs=ofs,
+                    station_metadata=station_metadata, logger=logger,
+                    qaqc_cfg=qaqc_cfg, report_collector=report_collector,
+                    sentinel_dropped_df=sentinel_df,
                 )
             except Exception as e_x:
                 logger.error('Fail when getting USGS '
@@ -668,7 +749,12 @@ def _fetch_and_format_station(
                 if data_station is None:
                     return None
                 timeseries = data_station
-                timeseries = timeseries[timeseries['OBS'].notna()]
+                timeseries, sentinel_df = _prep_retrieved_timeseries(
+                    timeseries, variable, station_id, source, ofs,
+                    qaqc_cfg, report_collector,
+                )
+                if timeseries is None:
+                    return None
 
                 if variable == 'water_level':
                     datum_shift = station_metadata[2]
@@ -680,7 +766,11 @@ def _fetch_and_format_station(
                     )
 
                 formatted_series = _format_timeseries(
-                    timeseries, variable, start_date_full, end_date_full
+                    timeseries, variable, start_date_full, end_date_full,
+                    station_id=station_id, source=source, ofs=ofs,
+                    station_metadata=station_metadata, logger=logger,
+                    qaqc_cfg=qaqc_cfg, report_collector=report_collector,
+                    sentinel_dropped_df=sentinel_df,
                 )
             except Exception as e_x:
                 logger.error('Fail when getting NDBC %s '
@@ -698,7 +788,12 @@ def _fetch_and_format_station(
                 if data_station is None:
                     return None
                 timeseries = data_station
-                timeseries = timeseries[timeseries['OBS'].notna()]
+                timeseries, sentinel_df = _prep_retrieved_timeseries(
+                    timeseries, variable, station_id, source, ofs,
+                    qaqc_cfg, report_collector,
+                )
+                if timeseries is None:
+                    return None
 
                 if variable == 'water_level':
                     datum_shift = station_metadata[2]
@@ -710,7 +805,11 @@ def _fetch_and_format_station(
                     )
 
                 formatted_series = _format_timeseries(
-                    timeseries, variable, start_date_full, end_date_full
+                    timeseries, variable, start_date_full, end_date_full,
+                    station_id=station_id, source=source, ofs=ofs,
+                    station_metadata=station_metadata, logger=logger,
+                    qaqc_cfg=qaqc_cfg, report_collector=report_collector,
+                    sentinel_dropped_df=sentinel_df,
                 )
             except Exception as e_x:
                 logger.error('Fail when getting CHS %s '
@@ -858,7 +957,8 @@ def _process_variable_obs(
     variable, prop, datum, datum_list, start_date, end_date,
     start_date_full, end_date_full, path, ofs, stationowner, var_list,
     control_files_path, data_observations_1d_station_path, logger,
-    config_file=None, continuation=None,
+    config_file=None, continuation=None, qaqc_cfg=None,
+    report_collector=None,
 ):
     """Process observation retrieval for a single variable.
 
@@ -1058,6 +1158,10 @@ def _process_variable_obs(
                 len(station_pairs), source, max_workers
             )
 
+            if qaqc_cfg is None:
+                qaqc_cfg = resolve_qaqc_config(
+                    prop, logger, config_file=config_file, base_path=path)
+
             with ThreadPoolExecutor(
                 max_workers=max_workers
             ) as executor:
@@ -1071,7 +1175,8 @@ def _process_variable_obs(
                     # run's parameters; a file from an earlier window/options
                     # is deleted and re-fetched (issue: stale cache reuse).
                     obs_signature = cache_manifest.run_signature(
-                        prop, variable=variable)
+                        prop, variable=variable,
+                        extra=qaqc_signature_extra(prop))
                     tail_start = (continuation or {}).get(
                         os.path.normpath(obs_path))
                     if tail_start is not None:
@@ -1120,6 +1225,8 @@ def _process_variable_obs(
                             config_file,
                             obs_signature,
                             tail_start is not None,
+                            qaqc_cfg,
+                            report_collector,
                         )
                         futures[future] = station_info[0]
                     else:
@@ -1210,6 +1317,31 @@ def get_station_observations(prop, logger, continuation=None):
                  var_list)
     parameter_validation(argu_list, datum_list, logger)
 
+    qaqc_cfg = resolve_qaqc_config(prop, logger, config_file=_conf, base_path=path)
+    report_collector = None
+    if qaqc_cfg['qaqc_enabled']:
+        yaml_file = qaqc_cfg['qaqc_config_file']
+        if not os.path.isfile(yaml_file):
+            logger.error('QARTOD YAML config file not found: %s. Abort!', yaml_file)
+            sys.exit(-1)
+        logger.info(
+            'QARTOD observation QA/QC ENABLED (config=%s, reject_suspect=%s, '
+            'action=%s, summary_csv=%s, audit_csv=%s)',
+            yaml_file,
+            qaqc_cfg['qaqc_reject_suspect'],
+            qaqc_cfg['qaqc_failed_action'],
+            qaqc_cfg['qaqc_write_summary'],
+            qaqc_cfg['qaqc_write_audit'],
+        )
+        if qaqc_cfg['qaqc_write_summary'] or qaqc_cfg['qaqc_write_audit']:
+            report_collector = QartodReportCollector(
+                ofs=ofs,
+                run_start=str(prop.start_date_full),
+                run_end=str(prop.end_date_full),
+                write_summary=qaqc_cfg['qaqc_write_summary'],
+                write_audit=qaqc_cfg['qaqc_write_audit'],
+            )
+
     # PROJ vertical-datum grid preflight (issues #127, #216, #295). This
     # pipeline converts every NAVD88 gauge into the requested datum, so a
     # host that cannot build a PROJ pipeline writes a control file that
@@ -1260,21 +1392,60 @@ def get_station_observations(prop, logger, continuation=None):
     )
     use_parallel_variables = parallel_cfg.get('parallel_variables', False)
 
-    if use_parallel_variables:
-        logger.info(
-            'Variable-level parallel mode ENABLED -- processing %d '
-            'variables concurrently.', len(var_list))
-        blank_results = []
-        with ThreadPoolExecutor(max_workers=len(var_list)) as var_executor:
-            var_futures = {}
+    try:
+        if use_parallel_variables:
+            logger.info(
+                'Variable-level parallel mode ENABLED -- processing %d '
+                'variables concurrently.', len(var_list))
+            blank_results = []
+            with ThreadPoolExecutor(max_workers=len(var_list)) as var_executor:
+                var_futures = {}
+                for variable in var_list:
+                    # Each thread gets its own copy of prop to avoid shared
+                    # mutable state across variables.
+                    prop_copy = copy.copy(prop)
+                    future = var_executor.submit(
+                        _process_variable_obs,
+                        variable,
+                        prop_copy,
+                        datum,
+                        datum_list,
+                        start_date,
+                        end_date,
+                        start_date_full,
+                        end_date_full,
+                        path,
+                        ofs,
+                        stationowner,
+                        var_list,
+                        control_files_path,
+                        data_observations_1d_station_path,
+                        logger,
+                        _conf,
+                        continuation,
+                        qaqc_cfg,
+                        report_collector,
+                    )
+                    var_futures[future] = variable
+
+                for future in as_completed(var_futures):
+                    variable = var_futures[future]
+                    try:
+                        is_blank = future.result()
+                        blank_results.append(is_blank)
+                    except Exception as ex:
+                        logger.error(
+                            'Error processing variable %s in parallel: %s',
+                            variable, ex)
+                        blank_results.append(False)
+
+            blank_file = sum(1 for b in blank_results if b)
+        else:
+            blank_file = 0
             for variable in var_list:
-                # Each thread gets its own copy of prop to avoid shared
-                # mutable state across variables.
-                prop_copy = copy.copy(prop)
-                future = var_executor.submit(
-                    _process_variable_obs,
+                is_blank = _process_variable_obs(
                     variable,
-                    prop_copy,
+                    prop,
                     datum,
                     datum_list,
                     start_date,
@@ -1288,47 +1459,16 @@ def get_station_observations(prop, logger, continuation=None):
                     control_files_path,
                     data_observations_1d_station_path,
                     logger,
-                    _conf,
-                    continuation,
+                    config_file=_conf,
+                    continuation=continuation,
+                    qaqc_cfg=qaqc_cfg,
+                    report_collector=report_collector,
                 )
-                var_futures[future] = variable
-
-            for future in as_completed(var_futures):
-                variable = var_futures[future]
-                try:
-                    is_blank = future.result()
-                    blank_results.append(is_blank)
-                except Exception as ex:
-                    logger.error(
-                        'Error processing variable %s in parallel: %s',
-                        variable, ex)
-                    blank_results.append(False)
-
-        blank_file = sum(1 for b in blank_results if b)
-    else:
-        blank_file = 0
-        for variable in var_list:
-            is_blank = _process_variable_obs(
-                variable,
-                prop,
-                datum,
-                datum_list,
-                start_date,
-                end_date,
-                start_date_full,
-                end_date_full,
-                path,
-                ofs,
-                stationowner,
-                var_list,
-                control_files_path,
-                data_observations_1d_station_path,
-                logger,
-                config_file=_conf,
-                continuation=continuation,
-            )
-            if is_blank:
-                blank_file += 1
+                if is_blank:
+                    blank_file += 1
+    finally:
+        if report_collector is not None and report_collector.has_records():
+            report_collector.flush(control_files_path, logger)
 
     # Check if all obs ctl files are blank. If so, exit program -- nothing
     # else to do.

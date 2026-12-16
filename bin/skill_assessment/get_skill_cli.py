@@ -14,6 +14,7 @@ or will generate the .obs/.prd files for you
 import argparse
 
 from ofs_skill.model_processing import model_properties
+from ofs_skill.obs_retrieval.qaqc import add_qaqc_cli_args, apply_qaqc_cli_args
 from ofs_skill.skill_assessment.get_skill import get_skill
 
 if __name__ == '__main__':
@@ -92,6 +93,13 @@ if __name__ == '__main__':
         action='store_true',
         help='Use all available forecast horizons between the '
         'start and end dates? True or False (boolean)')
+    parser.add_argument(
+        '-c',
+        '--config',
+        required=False,
+        default=None,
+        help='Path to configuration file (default: conf/ofs_dps.conf)')
+    add_qaqc_cli_args(parser)
 
     args = parser.parse_args()
     prop1 = model_properties.ModelProperties()
@@ -105,7 +113,9 @@ if __name__ == '__main__':
     prop1.stationowner = args.Station_Owner
     prop1.var_list = args.Var_Selection
     prop1.horizonskill = args.Horizon_Skill
+    prop1.config_file = args.config
     prop1.user_input_location = False
+    apply_qaqc_cli_args(prop1, args)
 
     prop1.forecast_hr = None
     if prop1.whichcast == 'forecast_a':

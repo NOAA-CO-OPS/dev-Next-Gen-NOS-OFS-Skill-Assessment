@@ -33,6 +33,7 @@ from ofs_skill.model_processing.station_ledger import (
 from ofs_skill.model_processing.station_ledger_inventory import reconcile_inventory
 from ofs_skill.obs_retrieval import parse_arguments_to_list, utils
 from ofs_skill.obs_retrieval.get_station_observations import get_station_observations
+from ofs_skill.obs_retrieval.qaqc import qaqc_signature_extra
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 from ofs_skill.obs_retrieval.utils import get_parallel_config
 from ofs_skill.skill_assessment import format_paired_one_d, metrics_paired_one_d
@@ -858,7 +859,7 @@ def _fresh_pair_int_path(prop, name_var, station_id, node, logger):
     pair_sig = cache_manifest.run_signature(
         prop,
         variable=_NAME_TO_VARIABLE.get(name_var, name_var),
-        extra={'whichcast': getattr(prop, 'whichcast', None)},
+        extra={'whichcast': getattr(prop, 'whichcast', None), **qaqc_signature_extra(prop)},
     )
     if not cache_manifest.artifact_is_fresh(int_path, pair_sig):
         return None
@@ -1033,7 +1034,10 @@ def _process_station_pair(i, read_station_ctl_file, read_ofs_ctl_file,
                 int_path,
                 cache_manifest.run_signature(
                     prop, variable=_NAME_TO_VARIABLE.get(name_var, name_var),
-                    extra={'whichcast': getattr(prop, 'whichcast', None)}),
+                    extra={
+                        'whichcast': getattr(prop, 'whichcast', None),
+                        **qaqc_signature_extra(prop),
+                    }),
                 prop.data_skill_1d_pair_path,
                 logger)
 
@@ -1295,7 +1299,10 @@ def _ensure_obs_files(read_station_ctl_file, p, name_var, logger_):
                 # otherwise every -cr run would delete the very files it
                 # exists to extend.
                 obs_sig = cache_manifest.run_signature(
-                    p, variable=_NAME_TO_VARIABLE.get(name_var, name_var))
+                    p,
+                    variable=_NAME_TO_VARIABLE.get(name_var, name_var),
+                    extra=qaqc_signature_extra(p),
+                )
                 if not cache_manifest.artifact_is_fresh(
                         obs_path, obs_sig,
                         ignore_keys=(cache_manifest.CONTINUATION_WINDOW_KEYS

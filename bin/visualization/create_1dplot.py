@@ -91,6 +91,11 @@ from ofs_skill.model_processing import (
     validate_secofs_local_vdatum,
 )
 from ofs_skill.obs_retrieval import parse_arguments_to_list, utils
+from ofs_skill.obs_retrieval.qaqc import (
+    add_qaqc_cli_args,
+    apply_qaqc_cli_args,
+    qaqc_signature_extra,
+)
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 from ofs_skill.obs_retrieval.utils import get_parallel_config
 from ofs_skill.obs_retrieval.vdatum_resilient import validate_proj_vdatum_grids
@@ -778,7 +783,7 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
                 pair_sig = cache_manifest.run_signature(
                     prop,
                     variable=_NAME_TO_VARIABLE.get(var_info[1], var_info[1]),
-                    extra={'whichcast': current_cast})
+                    extra={'whichcast': current_cast, **qaqc_signature_extra(prop)})
                 if not cache_manifest.artifact_is_fresh(pair_file, pair_sig):
                     logger.warning(
                         'Paired dataset %s was built for different run '
@@ -1437,6 +1442,7 @@ def _run_pipeline(run_args):
     prop1.continue_run = getattr(run_args, 'Continue_Run', False)
     prop1.continue_overlap_hours = getattr(
         run_args, 'Continue_Overlap', DEFAULT_CONTINUE_OVERLAP_HOURS)
+    apply_qaqc_cli_args(prop1, run_args)
 
     # This can only be changed if directly running get_node_ofs.py!
     prop1.user_input_location = False
@@ -1594,6 +1600,7 @@ def main(argv=None):
     parser.add_argument(
         '-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')
+    add_qaqc_cli_args(parser)
 
     args = parser.parse_args(argv)
 

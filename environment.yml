@@ -59,6 +59,7 @@ dependencies:
 
 
   # --- Domain Specific ---
+  - ioos-qc>=3.1.1
   - jigsawpy
   - ocsmesh
 

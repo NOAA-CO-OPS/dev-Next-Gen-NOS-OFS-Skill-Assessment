@@ -97,6 +97,7 @@ import socket
 
 from ofs_skill.model_processing import model_properties
 from ofs_skill.obs_retrieval.get_station_observations import get_station_observations
+from ofs_skill.obs_retrieval.qaqc import add_qaqc_cli_args, apply_qaqc_cli_args
 
 # Import directly from module to avoid circular import
 
@@ -116,6 +117,7 @@ def _run_pipeline(run_args):
     prop1.end_date_full = run_args.EndDate_full
     prop1.datum = run_args.Datum.upper()
     prop1.currents_bins_csv = getattr(run_args, 'Currents_Bins_Csv', None)
+    apply_qaqc_cli_args(prop1, run_args)
 
     if getattr(run_args, 'Station_Owner', None) is None:
         prop1.stationowner = 'co-ops,ndbc,usgs,chs'
@@ -191,6 +193,7 @@ def main(argv=None):
     parser.add_argument(
         '-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')
+    add_qaqc_cli_args(parser)
 
     args = parser.parse_args(argv)
 
