@@ -2152,6 +2152,12 @@ def get_node_ofs(prop, logger, model_dataset=None):
         # Format time step
         time_step = str(get_time_step(prop, logger)) + 'min'
         serieskey = model[[time_name, 'filename']].to_dataframe()
+        # A single model file can be listed twice (e.g. one forecast_a fields
+        # file), repeating every time step; reindex below needs unique times.
+        n_dup = int(serieskey.index.duplicated().sum())
+        if n_dup:
+            logger.info('Filename key: dropping %d repeated model time step(s).', n_dup)
+            serieskey = serieskey[~serieskey.index.duplicated(keep='first')]
         full_date_range = pd.date_range(
             start=serieskey.index.min(), end=serieskey.index.max(), freq=time_step
         )
