@@ -8,15 +8,23 @@ the WL stage run several hours on multi-month windows instead of seconds.
 
 After the fix, ``_precompute_scalar_data`` dispatches based on
 ``model[var].ndim`` so 2-D zeta extracts in one batched compute.
+
+Also covers ADCIRC (STOFS-2D-Global) stations files, which had no branch at
+all and raised ``UnboundLocalError`` (issue #305).
 """
 
 import logging
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import xarray as xr
 
-from ofs_skill.model_processing.get_node_ofs import _precompute_scalar_data
+from ofs_skill.model_processing.get_node_ofs import (
+    _precompute_scalar_data,
+    _precompute_stations_data,
+    format_waterlevel,
+)
 
 
 def _logger():
@@ -127,3 +135,75 @@ def test_precompute_zeta_2d_roms_path():
     assert arr.shape == (n_time, n_station)
     for i in range(n_station):
         np.testing.assert_array_equal(arr[:, i], ds['zeta'][:, i].values)
+
+
+def _adcirc_props():
+    return SimpleNamespace(
+        model_source='adcirc',
+        ofs='stofs_2d_glo',
+        ofsfiletype='stations',
+        whichcast='nowcast',
+        datum='MSL',
+        start_date_full='2026-02-16T00:00:00Z',
+        end_date_full='2026-02-17T00:00:00Z',
+    )
+
+
+def _make_adcirc_dataset(n_time=24, n_station=8):
+    """STOFS-2D-Global-like stations dataset: lazy, zeta only."""
+    rng = np.random.default_rng(2)
+    return xr.Dataset(
+        {
+            'zeta': (
+                ('time', 'station'),
+                rng.standard_normal((n_time, n_station)),
+            ),
+        },
+        coords={'time': _hour_times(n_time)},
+    ).chunk({'time': 10})
+
+
+# Out of order and non-contiguous, so a mix-up between station position and
+# model index gives wrong values.
+_ADCIRC_CTL: tuple = ([], [6, 1, 4], [0, 0, 0], [0.0, 0.0, 0.0], ['a', 'b', 'c'])
+
+
+def test_precompute_zeta_adcirc_stations():
+    """ADCIRC stations zeta batches and picks the requested stations."""
+    ds = _make_adcirc_dataset()
+
+    result = _precompute_scalar_data(
+        _adcirc_props(), ds, _ADCIRC_CTL, 'zeta', _logger())
+
+    np.testing.assert_array_equal(
+        result['scalar_data'], ds['zeta'].values[:, _ADCIRC_CTL[1]])
+
+
+def test_adcirc_batch_matches_per_station_water_level():
+    """The formatted series is the same with and without the batch."""
+    ds = _make_adcirc_dataset()
+    prop = _adcirc_props()
+    precomputed = _precompute_stations_data(
+        prop, ds, _ADCIRC_CTL, 'zeta', _logger())
+
+    for i in range(len(_ADCIRC_CTL[1])):
+        batched = format_waterlevel(
+            prop, ds, _ADCIRC_CTL, 'zeta', i, _logger(), precomputed)
+        sequential = format_waterlevel(
+            prop, ds, _ADCIRC_CTL, 'zeta', i, _logger())
+        assert batched[0]
+        assert batched == sequential
+
+
+@pytest.mark.parametrize('model_source, model_var', [
+    ('adcirc', 'temp'),
+    ('adcirc', 'salinity'),
+    ('unknown', 'zeta'),
+])
+def test_no_batch_layout_returns_none(model_source, model_var):
+    """Unsupported combinations fall back instead of raising."""
+    prop = _adcirc_props()
+    prop.model_source = model_source
+
+    assert _precompute_scalar_data(
+        prop, _make_adcirc_dataset(), _ADCIRC_CTL, model_var, _logger()) is None
