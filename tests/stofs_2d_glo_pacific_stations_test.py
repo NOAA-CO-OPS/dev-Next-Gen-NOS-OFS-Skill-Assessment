@@ -41,14 +41,16 @@ _PACIFIC_STATIONS = [
 ]
 
 
-@pytest.fixture(scope='module')
-def stofs_2d_glo_geometry():
+@pytest.fixture(name='stofs_2d_glo_geometry', scope='module')
+def fixture_stofs_2d_glo_geometry():
+    """Extent polygon and bounding box from the shipped shapefile."""
     return ofs_geometry('stofs_2d_glo', None, _LOGGER)
 
 
 def test_pacific_stations_reach_the_inventory(monkeypatch,
                                               stofs_2d_glo_geometry):
-    def fake_get_inventory(station_type, url_params, variable, logger):
+    """All listed Pacific stations pass both inventory filters."""
+    def fake_get_inventory(station_type, *_args):
         if station_type != 'waterlevels':
             return {'stations': []}
         return {'stations': [
