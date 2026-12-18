@@ -10,8 +10,13 @@ from logging import Logger
 
 import numpy as np  # Ensure numpy is imported
 import shapefile
+import shapely
+from shapely.geometry import Polygon
 
 from ofs_skill.obs_retrieval import utils
+
+# Stations this close (degrees) outside the extent polygon are kept.
+EXTENT_BUFFER_DEG = 0.04
 
 
 def normalize_longitudes(longitudes):
@@ -20,6 +25,69 @@ def normalize_longitudes(longitudes):
     mask = lons > 180
     lons[mask] -= 360
     return lons
+
+
+def to_extent_longitudes(longitudes, lon_2: float) -> np.ndarray:
+    """
+    Convert -180..180 station longitudes to the convention of an OFS extent.
+
+    An extent that crosses the date line is kept in 0..360 (see
+    ofs_geometry), which shows as a maximum longitude above 180. Only then
+    are the longitudes converted; otherwise they are returned unchanged.
+
+    Args:
+        longitudes: Station longitude(s), -180..180
+        lon_2: Maximum longitude of the OFS extent
+
+    Returns:
+        Array of longitudes comparable with the extent
+    """
+    lons = np.asarray(longitudes, dtype=float)
+    return lons % 360 if lon_2 > 180 else lons
+
+
+def split_longitude_bounds(
+    lon_1: float,
+    lon_2: float,
+) -> list[tuple[float, float]]:
+    """
+    Express extent longitude bounds as one or two -180..180 ranges.
+
+    Station services take -180..180 bounding boxes, so an extent that
+    crosses the date line needs one request on each side of it.
+
+    Args:
+        lon_1: Minimum longitude of the OFS extent
+        lon_2: Maximum longitude of the OFS extent
+
+    Returns:
+        List of (min_lon, max_lon): two if the extent crosses the date
+        line, otherwise the input bounds
+    """
+    if lon_1 < 180 < lon_2:
+        return [(lon_1, 180.0), (-180.0, lon_2 - 360)]
+    return [(lon_1, lon_2)]
+
+
+def stations_within_extent(longitudes, latitudes, ofs_mask) -> np.ndarray:
+    """
+    Flag stations inside the OFS extent polygon, buffered by 0.04 degrees.
+
+    Args:
+        longitudes: Station longitudes, -180..180
+        latitudes: Station latitudes
+        ofs_mask: List of (lon, lat) tuples from ofs_geometry
+
+    Returns:
+        Boolean array, True for stations inside the buffered polygon
+    """
+    polygon = Polygon(ofs_mask)
+    lons = to_extent_longitudes(longitudes, polygon.bounds[2])
+    buffered = polygon.buffer(EXTENT_BUFFER_DEG)
+    shapely.prepare(buffered)
+    return shapely.contains_xy(
+        buffered, lons, np.asarray(latitudes, dtype=float))
+
 
 def get_response_1(
     first: dict
@@ -161,6 +229,9 @@ def ofs_geometry(
             - lat_2: Maximum latitude
             - lon_1: Minimum longitude
             - lon_2: Maximum longitude
+        Longitudes are -180..180, except for a STOFS extent that crosses the
+        date line (stofs_3d_pac): that one stays in 0..360, so lon_2 is
+        above 180.
 
     Raises:
         Exception: If shapefile cannot be read or processed
@@ -223,7 +294,11 @@ def ofs_geometry(
             )
 
         # --- NORMALIZE LONGITUDES ONLY FOR STOFS MODELS ---
-        if 'stofs' in ofs.lower():
+        # An extent that crosses the date line must stay in 0..360:
+        # converting it vertex by vertex folds the polygon, which then
+        # spans -180..180 and encloses the wrong region.
+        crosses_date_line = lon_1 < 180 < lon_2
+        if 'stofs' in ofs.lower() and not crosses_date_line:
             norm_lons = normalize_longitudes([pt[0] for pt in ofs_mask])
             ofs_mask = [(float(lon), pt[1]) for lon, pt in zip(norm_lons, ofs_mask)]
             lon_1 = float(min(norm_lons))

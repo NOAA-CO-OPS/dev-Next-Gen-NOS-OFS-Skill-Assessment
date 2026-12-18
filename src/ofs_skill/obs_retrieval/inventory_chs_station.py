@@ -13,6 +13,8 @@ from logging import Logger
 import pandas as pd
 from searvey._chs_api import get_chs_stations
 
+from ofs_skill.obs_retrieval.ofs_geometry import split_longitude_bounds
+
 
 def inventory_chs_station(
     lat1: float,
@@ -31,7 +33,8 @@ def inventory_chs_station(
         lat1: Minimum latitude
         lat2: Maximum latitude
         lon1: Minimum longitude
-        lon2: Maximum longitude
+        lon2: Maximum longitude (above 180 if the extent crosses the
+            date line)
         logger: Logger instance for logging messages
 
     Returns:
@@ -58,10 +61,14 @@ def inventory_chs_station(
 
     try:
         logger.info('Calling CHS service for inventory...')
-        data = get_chs_stations(
-            lon_min=lon1, lon_max=lon2,
-            lat_min=lat1, lat_max=lat2,
-        )
+        # One request per side of the date line; a single request otherwise.
+        data = pd.concat([
+            get_chs_stations(
+                lon_min=lon_min, lon_max=lon_max,
+                lat_min=lat1, lat_max=lat2,
+            )
+            for lon_min, lon_max in split_longitude_bounds(lon1, lon2)
+        ], ignore_index=True)
     except Exception as ex:
         logger.error('CHS data download failed! Error: %s', ex)
         return None
