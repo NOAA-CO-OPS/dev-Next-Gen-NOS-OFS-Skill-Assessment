@@ -670,7 +670,7 @@ def index_nearest_node(
 
                 if len(nearby_nodes) == 0:
                     logger.warning(f'No nearby nodes found for station {obs_p}')
-                    index_min_dist.append(-1)
+                    index_min_dist.append(np.nan)
                     continue
                 # Compute squared distances (ignoring NaNs safely)
                 dist = []
@@ -687,7 +687,7 @@ def index_nearest_node(
 
                 if np.all(np.isnan(dist)):
                    logger.warning(f'All distances NaN for station {obs_p}')
-                   index_min_dist.append(-1)
+                   index_min_dist.append(np.nan)
                 else:
                    nearest_idx = int(nearby_nodes[np.nanargmin(dist)][0])
                    index_min_dist.append(nearest_idx)
@@ -974,8 +974,8 @@ def index_nearest_depth(
 
                 if np.isnan(node) or np.isnan(float(station_ctl_file_extract[idx][3])):
                    logger.warning(f'No nearby depth found for node {idx + 1}')
-                   index_min_dist.append(-1)
-                   depth_value.append(-1)
+                   index_min_depth.append(np.nan)
+                   depth_value.append(np.nan)
                    continue
 
                 #model_depths = z_coords_1d[0,node,:]

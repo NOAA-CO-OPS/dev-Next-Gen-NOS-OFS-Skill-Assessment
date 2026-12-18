@@ -42,6 +42,7 @@ import pandas as pd
 import s3fs
 import xarray as xr
 
+from ofs_skill.model_processing.station_distance import wrap_longitude
 from ofs_skill.obs_retrieval import utils, vdatum_resilient
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 
@@ -775,7 +776,7 @@ def _apply_datum_offset(prop: Any, node: int, model: xr.Dataset,
                                         nativedatum,
                                         prop.datum.lower(),
                                         _node_value(model, 'y', node),
-                                        _node_value(model, 'x', node) - 360,
+                                        wrap_longitude(_node_value(model, 'x', node)),
                                         dummyval, #use dummy value
                                         epoch=None,
                                         logger=logger,
