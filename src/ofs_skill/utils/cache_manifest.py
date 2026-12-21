@@ -45,7 +45,7 @@ from ofs_skill.utils.timeseries_coverage import (
 MANIFEST_FILENAME = '.ofs_cache_manifest.json'
 
 # Bump when the signature schema changes so old indexes invalidate safely.
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
 
 # One lock guards all index read/modify/write cycles. The indexes are tiny
 # and written rarely (once per artifact (re)generation), so a single global
