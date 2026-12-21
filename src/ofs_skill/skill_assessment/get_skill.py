@@ -1892,7 +1892,10 @@ def get_skill(prop, logger):
         files across every variable in a single ``get_node_ofs`` pass.
         """
         # --- Stage 1: Observation .ctl and .obs for ALL variables ---
-        station_ctl_by_var = {}
+        # station_ctl_file_extract() catches FileNotFoundError internally and
+        # returns None both for missing files and for genuinely empty (0-byte)
+        # control files, so check os.path.isfile(ctl_path) explicitly after
+        # ensure_fresh() before extracting.
         any_obs_ctl_missing = False
         for var_name in p.var_list:
             nv = name_convent(var_name)
@@ -1903,11 +1906,8 @@ def get_skill(prop, logger):
             cache_manifest.ensure_fresh(
                 ctl_path, obs_ctl_sig, p.control_files_path, 'obs ctl', logger
             )
-            try:
-                station_ctl_by_var[var_name] = station_ctl_file_extract(ctl_path)
-            except FileNotFoundError:
+            if not os.path.isfile(ctl_path):
                 any_obs_ctl_missing = True
-                station_ctl_by_var[var_name] = None
 
         if any_obs_ctl_missing:
             logger.info(
@@ -1917,18 +1917,14 @@ def get_skill(prop, logger):
             )
             get_station_observations(p, logger)
             _clear_obs_frame_cache()
-            for var_name in p.var_list:
-                if station_ctl_by_var.get(var_name) is None:
-                    nv = name_convent(var_name)
-                    ctl_path = os.path.join(
-                        p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
-                    )
-                    try:
-                        station_ctl_by_var[var_name] = station_ctl_file_extract(
-                            ctl_path
-                        )
-                    except FileNotFoundError:
-                        station_ctl_by_var[var_name] = None
+
+        station_ctl_by_var = {}
+        for var_name in p.var_list:
+            nv = name_convent(var_name)
+            ctl_path = os.path.join(
+                p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
+            )
+            station_ctl_by_var[var_name] = station_ctl_file_extract(ctl_path)
 
         needs_obs_fetch = False
         obs_continuation = {}
