@@ -542,7 +542,6 @@ def get_parallel_config(logger=None, config_file=None):
         'ha_workers': _auto_workers('ha_workers'),
         'plot_workers': 4,
         'parallel_variables': False,
-        'parallel_workflow': False,
         'parallel_stations': False,
         'parallel_plotting': False,
         'parallel_obs_variables': False,
@@ -570,9 +569,12 @@ def get_parallel_config(logger=None, config_file=None):
     val = raw.get('parallel_variables', 'false').strip().lower()
     result['parallel_variables'] = val in ('true', '1', 'yes')
 
-    # Parse parallel_workflow
-    val = raw.get('parallel_workflow', 'false').strip().lower()
-    result['parallel_workflow'] = val in ('true', '1', 'yes')
+    if raw.get('parallel_workflow', '').strip().lower() in ('true', '1', 'yes'):
+        logger.warning(
+            "'parallel_workflow' in [parallelization] is deprecated and "
+            'ignored; observation preflight runs once across all variables '
+            'before model extraction.'
+        )
 
     # Parse parallel_stations
     val = raw.get('parallel_stations', 'false').strip().lower()

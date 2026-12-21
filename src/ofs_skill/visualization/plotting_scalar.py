@@ -51,8 +51,6 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
-_ORIG_GET_STATION_TIDAL_DATA = get_station_tidal_data
-
 
 def oned_scalar_plot(
     now_fores_paired: list[pd.DataFrame],
@@ -323,18 +321,13 @@ def oned_scalar_plot(
             start_dt = data_times.min().to_pydatetime()
             end_dt = data_times.max().to_pydatetime()
 
-            custom_fetcher = (
-                get_station_tidal_data
-                if get_station_tidal_data is not _ORIG_GET_STATION_TIDAL_DATA
-                else None
-            )
             tidal_data, tidal_info_loaded = load_or_fetch_tidal_predictions(
                 start_dt,
                 end_dt,
                 prop,
                 str(station_id[0]),
                 logger,
-                fetcher=custom_fetcher,
+                fetcher=get_station_tidal_data,
             )
             if tidal_info_loaded:
                 tidal_info.update(tidal_info_loaded)

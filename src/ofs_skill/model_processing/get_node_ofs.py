@@ -9,6 +9,7 @@ with the time series
 """
 
 import copy
+import gc
 import logging
 import logging.config
 import math
@@ -16,6 +17,7 @@ import os
 import re
 import sys
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -593,8 +595,6 @@ def _batch_extract(
         Max timesteps per ``dask.compute`` call. Smaller values trade
         more compute invocations for lower peak memory.
     """
-    import gc
-
     import dask
 
     n = len(idx_list)
@@ -715,8 +715,6 @@ def _batch_extract_multi(
         One ``(time, n_stations)`` array per entry in ``var_names``, in
         the same order.
     """
-    import gc
-
     import dask
 
     n = len(idx_list)
@@ -2247,6 +2245,7 @@ def get_node_ofs(prop, logger, model_dataset=None):
     # user_input_location == True
     prop.cumulative_ts = 0
     has_loaded_chunk = False
+    prev_chunk_last_time = None
     prd_stamp_lock = threading.Lock()
     pending_prd_stamps: dict[str, dict] = {}
     failed_prd_paths: set[str] = set()
@@ -2270,7 +2269,11 @@ def get_node_ofs(prop, logger, model_dataset=None):
 
             logging.info('Lazily loaded dataset complete for %s!', prop.whichcast)
 
-            # Clip overlapping forecast_b station tails at the seam before the next chunk
+            # Clip overlapping forecast_b station tails at the seam before the
+            # next chunk. Each stations NetCDF file spans a multi-day forecast
+            # cycle, so chunk k overlaps chunk k+1; fields NetCDF files are
+            # single-timestep or non-overlapping lead-hour slices already
+            # filtered by list_of_files, so fields batches do not overlap.
             if (prop.whichcast == 'forecast_b'
                     and prop.ofsfiletype == 'stations'
                     and chunk_idx + 1 < len(file_chunks)):
@@ -2353,8 +2356,16 @@ def get_node_ofs(prop, logger, model_dataset=None):
             if n_dup:
                 logger.info('Filename key: dropping %d repeated model time step(s).', n_dup)
                 serieskey = serieskey[~serieskey.index.duplicated(keep='first')]
+            key_start = serieskey.index.min()
+            step_td_key = pd.Timedelta(minutes=get_time_step(prop, logger))
+            if (
+                prev_chunk_last_time is not None
+                and pd.notna(key_start)
+                and key_start > prev_chunk_last_time + step_td_key
+            ):
+                key_start = prev_chunk_last_time + step_td_key
             full_date_range = pd.date_range(
-                start=serieskey.index.min(), end=serieskey.index.max(), freq=time_step
+                start=key_start, end=serieskey.index.max(), freq=time_step
             )
             serieskey = serieskey.reindex(full_date_range)
             # Write 'key' that lists all model files used to construct
@@ -2409,9 +2420,65 @@ def get_node_ofs(prop, logger, model_dataset=None):
             model = _resample_time_vars_only(model, time_name, time_step, logger)
             logger.info('Resample complete on a %s time axis.', prop.model_source)
 
+        # Fill any missing model timesteps that fall right between the end of
+        # the previous batch and the start of this batch so inter-batch gaps
+        # emit NaN rows just like intra-batch gaps.
+        time_var = 'ocean_time' if prop.model_source == 'roms' else 'time'
+        try:
+            step_minutes = get_time_step(prop, logger)
+            step_td = pd.Timedelta(minutes=step_minutes)
+            t_vals_now = model[time_var].values
+            if t_vals_now.size > 0:
+                cur_first_ts = pd.Timestamp(t_vals_now[0])
+                if (
+                    prev_chunk_last_time is not None
+                    and cur_first_ts > prev_chunk_last_time + step_td
+                ):
+                    seam_gap_times = pd.date_range(
+                        start=prev_chunk_last_time + step_td,
+                        end=cur_first_ts - pd.Timedelta(seconds=1),
+                        freq=f'{step_minutes}min',
+                    )
+                    if len(seam_gap_times) > 0:
+                        logger.info(
+                            'Inserting %d NaN timestep(s) across batch boundary (%s -> %s).',
+                            len(seam_gap_times),
+                            str(prev_chunk_last_time),
+                            str(cur_first_ts),
+                        )
+                        time_vars = [
+                            v for v in model.data_vars
+                            if time_var in model[v].dims and v != 'filename'
+                        ]
+                        static_vars = [
+                            v for v in model.data_vars
+                            if time_var not in model[v].dims
+                        ]
+                        if time_vars:
+                            padded_times = np.concatenate([
+                                seam_gap_times.to_numpy(dtype=model[time_var].dtype),
+                                t_vals_now,
+                            ])
+                            padded = model[time_vars].reindex(
+                                {time_var: padded_times}
+                            )
+                            for sname in static_vars:
+                                padded[sname] = model[sname]
+                            for cname, cvar in model.coords.items():
+                                if (
+                                    cname not in padded.coords
+                                    and time_var not in cvar.dims
+                                ):
+                                    padded = padded.assign_coords({cname: cvar})
+                            model = padded
+                prev_chunk_last_time = pd.Timestamp(model[time_var].values[-1])
+        except Exception as exc:
+            logger.warning(
+                'Could not check inter-batch seam gap (%s); continuing.', exc
+            )
+
         # Calculate cumulative timesteps for the short-circuit check
         try:
-            time_var = 'ocean_time' if prop.model_source == 'roms' else 'time'
             chunk_ts = int(model.sizes[time_var])
         except Exception:
             chunk_ts = 0
@@ -2566,7 +2633,7 @@ def get_node_ofs(prop, logger, model_dataset=None):
                         )
                         model_station = ofs_ctlfile[4][i]
 
-                    # NEW: Properly construct the extra dictionary for the signature stamp
+                    # Construct the extra dictionary for the cache-manifest signature
                     prd_extra = {'whichcast': prop_local.whichcast}
                     if prop_local.whichcast == 'forecast_a':
                         prd_extra['forecast_hr'] = prop_local.forecast_hr
@@ -2771,8 +2838,6 @@ def get_node_ofs(prop, logger, model_dataset=None):
                     variable,
                 )
             except Exception as ex:
-                import traceback
-
                 logger.error('Error happened when process %s - %s', variable, str(ex))
                 logger.error('Full traceback:\n%s', traceback.format_exc())
             finally:
@@ -2848,7 +2913,6 @@ def get_node_ofs(prop, logger, model_dataset=None):
             except Exception:
                 pass
             del model
-            import gc
             gc.collect()
 
     # Record manifest entries once after all chunks complete so a skipped
