@@ -24,6 +24,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+import ofs_skill.model_processing.do_horizon_skill_utils as do_horizon_skill_utils
+
 # Use new package imports - import directly from modules to avoid circular import
 from ofs_skill.model_processing.get_datum_offset import get_datum_offset as get_datum_offset_func
 from ofs_skill.model_processing.get_datum_offset import (
@@ -2178,6 +2180,20 @@ def get_node_ofs(prop, logger, model_dataset=None):
     )
     os.makedirs(prop.plotly_maps, exist_ok=True)
 
+    if (
+        getattr(prop, 'horizonskill', False)
+        and not getattr(prop, 'data_horizon_1d_node_path', '')
+        and 'horizon_model_dir' in dir_params
+    ):
+        prop.data_horizon_1d_node_path = os.path.join(
+            prop.path,
+            dir_params['data_dir'],
+            dir_params['model_dir'],
+            dir_params['1d_node_dir'],
+            dir_params['horizon_model_dir'],
+        )
+        os.makedirs(prop.data_horizon_1d_node_path, exist_ok=True)
+
     # Reformat start & end dates
     # Convert ISO format to internal format for processing
     # Use local variables to avoid modifying prop permanently
@@ -2230,10 +2246,13 @@ def get_node_ofs(prop, logger, model_dataset=None):
     prop.ctl_flag = 0  # Need flag to track control file production if
     # user_input_location == True
     prop.cumulative_ts = 0
+    has_loaded_chunk = False
+    prd_stamp_lock = threading.Lock()
+    pending_prd_stamps: dict[str, dict] = {}
+    failed_prd_paths: set[str] = set()
+    started_variables: set[str] = set()
 
     for chunk_idx, chunk_list in enumerate(file_chunks):
-        prop.is_first_chunk = (chunk_idx == 0)
-        prop.is_last_chunk = (chunk_idx == len(file_chunks) - 1)
         if model_dataset is not None:
             model = model_dataset
             if not model:
@@ -2255,8 +2274,13 @@ def get_node_ofs(prop, logger, model_dataset=None):
             if (prop.whichcast == 'forecast_b'
                     and prop.ofsfiletype == 'stations'
                     and chunk_idx + 1 < len(file_chunks)):
+                remaining_files = [
+                    fpath
+                    for later_chunk in file_chunks[chunk_idx + 1 :]
+                    for fpath in later_chunk
+                ]
                 next_start = _peek_next_chunk_start_time(
-                    file_chunks[chunk_idx + 1], prop, logger
+                    remaining_files, prop, logger
                 )
                 if next_start is not None:
                     time_name_clip = (
@@ -2281,6 +2305,12 @@ def get_node_ofs(prop, logger, model_dataset=None):
                         except Exception:
                             pass
                         continue
+
+        # Set is_first_chunk from actual loaded batches rather than list index
+        # so a skipped leading batch does not break headers, .ctl creation,
+        # datum reports, or filename-key truncation.
+        prop.is_first_chunk = not has_loaded_chunk
+        has_loaded_chunk = True
 
         if model_dataset is None and use_custom_files and prop.is_first_chunk:
             # Check if dates of loaded model data overlap with user-input dates
@@ -2333,18 +2363,17 @@ def get_node_ofs(prop, logger, model_dataset=None):
             filename = f'{prop.ofs}_{prop.whichcast}_filename_key.csv'
             filepath = Path(os.path.join(prop.data_model_1d_node_path,
                                          filename)).as_posix()
-            if (getattr(prop, 'continuation_prd_merge', False)
-                    and os.path.isfile(filepath)):
-                # A continuation pass only loaded the tail's model files, so
-                # writing this key wholesale would drop every filename the
-                # earlier run recorded -- and the plot-side merge would then
-                # lose the hover text for the whole head of the series.
+            if (
+                (getattr(prop, 'continuation_prd_merge', False) or not prop.is_first_chunk)
+                and os.path.isfile(filepath)
+            ):
+                # A continuation pass (or a subsequent chunk) only loaded part
+                # of the window's model files; merge with the existing key on
+                # disk and rewrite once so earlier rows are neither dropped nor
+                # duplicated.
                 serieskey = _merge_filename_key(filepath, serieskey, logger)
 
-            if prop.is_first_chunk and not getattr(prop, 'continuation_prd_merge', False):
-                serieskey.to_csv(filepath, index_label='DateTime')
-            else:
-                serieskey.to_csv(filepath, mode='a', header=not os.path.isfile(filepath))
+            serieskey.to_csv(filepath, index_label='DateTime')
         except KeyError:
             # Expected whenever a cached/pre-loaded dataset is reused: the
             # filename bookkeeping variable is dropped during resampling,
@@ -2443,8 +2472,16 @@ def get_node_ofs(prop, logger, model_dataset=None):
                 # We only short-circuit when not in user_input_location mode
                 # (custom xy needs the ctl flag flow) and not in horizon-skill
                 # mode (horizon output is per-cycle, separate accounting).
-                if not prop_local.user_input_location and not getattr(
-                    prop_local, 'horizonskill', False
+                is_horizon_cycle = bool(
+                    getattr(prop_local, 'horizonskill', False)
+                    and prop_local.whichcast == 'forecast_a'
+                )
+                with prd_stamp_lock:
+                    var_already_started = variable in started_variables
+                if (
+                    not var_already_started
+                    and not prop_local.user_input_location
+                    and not is_horizon_cycle
                 ):
                     n_stations = len(ofs_ctlfile[1])
                     # Best-effort: derive the expected per-station row count
@@ -2464,6 +2501,9 @@ def get_node_ofs(prop, logger, model_dataset=None):
                             n_stations,
                         )
                         return
+
+                with prd_stamp_lock:
+                    started_variables.add(variable)
 
                 # Batch-extract all station data. Applies to BOTH stations and
                 # fields files: the win is that each backing chunk is read and
@@ -2531,8 +2571,14 @@ def get_node_ofs(prop, logger, model_dataset=None):
                     if prop_local.whichcast == 'forecast_a':
                         prd_extra['forecast_hr'] = prop_local.forecast_hr
 
-                    if (prop_local.whichcast == 'forecast_a' and
-                        not prop_local.horizonskill):
+                    station_is_horizon_cycle = bool(
+                        getattr(prop_local, 'horizonskill', False)
+                        and prop_local.whichcast == 'forecast_a'
+                    )
+                    if (
+                        prop_local.whichcast == 'forecast_a'
+                        and not station_is_horizon_cycle
+                    ):
                         prd_path = (
                             f'{prop_local.data_model_1d_node_path}'
                             f'/{ofs_ctlfile[4][i]}_'
@@ -2540,7 +2586,61 @@ def get_node_ofs(prop, logger, model_dataset=None):
                             f'{ofs_ctlfile[1][i]}_'
                             f'{prop_local.whichcast}_{prop_local.forecast_hr}_'
                             f'{prop_local.ofsfiletype}_model.prd')
-                    elif prop_local.horizonskill:
+                    elif station_is_horizon_cycle:
+                        if formatted_series:
+                            cycle_ymd = (
+                                prop_local.start_date_full.split('T')[0].replace('-', '')
+                            )
+                            cycle_hr = (
+                                str(prop_local.forecast_hr)
+                                .strip()
+                                .lower()
+                                .replace('z', '')
+                                .zfill(2)
+                            )
+                            datecycle = f'{cycle_ymd}-{cycle_hr}hr-forecast'
+                            horizon_filename = (
+                                f'{prop_local.ofs}_{ofs_ctlfile[4][i]}_'
+                                f'{name_conventions[0]}_fcst_horizons.csv'
+                            )
+                            df_cycle = do_horizon_skill_utils.pandas_processing(
+                                name_conventions[0], datecycle, list(formatted_series)
+                            )
+                            if getattr(prop_local, '_horizon_accumulator', None) is not None:
+                                do_horizon_skill_utils.accumulate_cycle(
+                                    prop_local, horizon_filename, df_cycle, datecycle
+                                )
+                            else:
+                                os.makedirs(
+                                    prop_local.data_horizon_1d_node_path, exist_ok=True
+                                )
+                                horizon_filepath = os.path.join(
+                                    prop_local.data_horizon_1d_node_path,
+                                    horizon_filename,
+                                )
+                                if os.path.isfile(horizon_filepath):
+                                    merge_prop = prop_local
+                                    if not hasattr(prop_local, 'datecycles'):
+                                        merge_prop = copy.copy(prop_local)
+                                        existing_cols = list(
+                                            pd.read_csv(horizon_filepath, nrows=0).columns
+                                        )
+                                        merge_prop.datecycles = [
+                                            c for c in existing_cols if 'forecast' in c
+                                        ] + [datecycle]
+                                    df_merged = do_horizon_skill_utils.pandas_merge(
+                                        horizon_filepath,
+                                        df_cycle,
+                                        datecycle,
+                                        merge_prop,
+                                    )
+                                else:
+                                    df_merged = (
+                                        do_horizon_skill_utils._coerce_cycle_dtypes(
+                                            df_cycle, datecycle
+                                        )
+                                    )
+                                df_merged.to_csv(horizon_filepath, index=False)
                         return (datum_offset, model_station)
                     else:
                         prd_path = (
@@ -2554,15 +2654,16 @@ def get_node_ofs(prop, logger, model_dataset=None):
                     if _write_prd(prd_path, formatted_series,
                                   name_conventions[0], prop_local, logger,
                                   datum_offset):
-                        # Record the artifact on the final chunk once all appends are complete
-                        if getattr(prop_local, 'is_last_chunk', True):
-                            cache_manifest.record_artifact(
-                                prd_path,
-                                cache_manifest.run_signature(
-                                    prop_local, variable=variable,
-                                    extra=prd_extra),
-                                prop_local.data_model_1d_node_path,
-                                logger)
+                        prd_sig = cache_manifest.run_signature(
+                            prop_local, variable=variable, extra=prd_extra
+                        )
+                        with prd_stamp_lock:
+                            if prd_path not in failed_prd_paths:
+                                pending_prd_stamps[prd_path] = prd_sig
+                    else:
+                        with prd_stamp_lock:
+                            failed_prd_paths.add(prd_path)
+                            pending_prd_stamps.pop(prd_path, None)
 
                     return (datum_offset, model_station)
 
@@ -2732,7 +2833,7 @@ def get_node_ofs(prop, logger, model_dataset=None):
                     # make_horizon_series) would never see. Re-share the outer
                     # prop's accumulator so all variables/cycles append into the
                     # same store.
-                    if hasattr(prop, '_horizon_accumulator'):
+                    if getattr(prop, '_horizon_accumulator', None) is not None:
                         prop_local._horizon_accumulator = prop._horizon_accumulator
                     futures.append(executor.submit(_extract_variable, variable, prop_local))
                 for f in futures:
@@ -2749,6 +2850,17 @@ def get_node_ofs(prop, logger, model_dataset=None):
             del model
             import gc
             gc.collect()
+
+    # Record manifest entries once after all chunks complete so a skipped
+    # trailing chunk never drops manifest stamps and worker threads never
+    # race on rewriting .ofs_cache_manifest.json.
+    for prd_path, prd_sig in pending_prd_stamps.items():
+        cache_manifest.record_artifact(
+            prd_path,
+            prd_sig,
+            prop.data_model_1d_node_path,
+            logger,
+        )
 
     logger.info('Finished with model data processing!')
     return model if model_dataset is not None else None

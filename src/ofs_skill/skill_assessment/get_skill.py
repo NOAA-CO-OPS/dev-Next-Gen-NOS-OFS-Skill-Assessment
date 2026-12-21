@@ -670,14 +670,17 @@ def prepare_series(read_station_ctl_file, read_ofs_ctl_file, prop,
                 result = get_node_ofs(prop, logger,
                                       model_dataset=cached)
                 _set_cached_model(prop, result)
-            try:
-                ofs_df = pd.read_csv(prd_path,
-                    sep=r'\s+',
-                    header=None,
-                    skiprows=series_rows_to_skip(prd_path)
-                    )
-            except EmptyDataError:
-                return None
+            if os.path.isfile(prd_path):
+                try:
+                    ofs_df = pd.read_csv(prd_path,
+                        sep=r'\s+',
+                        header=None,
+                        skiprows=series_rows_to_skip(prd_path)
+                        )
+                except EmptyDataError:
+                    return None
+            else:
+                logger.error('%s is missing after OFS extraction', prd_path)
 
         if (
             ofs_df is not None
@@ -1832,6 +1835,49 @@ def get_skill(prop, logger):
         dir_params['visual_maps'])
     os.makedirs(prop.plotly_maps, exist_ok=True)
 
+    if getattr(prop, 'horizonskill', False):
+        if not getattr(prop, 'visuals_horizon_path', '') and 'visual_horizon_dir' in dir_params:
+            prop.visuals_horizon_path = os.path.join(
+                prop.path,
+                dir_params['data_dir'],
+                dir_params['visual_dir'],
+                dir_params['visual_horizon_dir'],
+            )
+        if getattr(prop, 'visuals_horizon_path', ''):
+            os.makedirs(prop.visuals_horizon_path, exist_ok=True)
+
+        if not getattr(prop, 'data_horizon_1d_node_path', '') and 'horizon_model_dir' in dir_params:
+            prop.data_horizon_1d_node_path = os.path.join(
+                prop.path,
+                dir_params['data_dir'],
+                dir_params['model_dir'],
+                dir_params['1d_node_dir'],
+                dir_params['horizon_model_dir'],
+            )
+        if getattr(prop, 'data_horizon_1d_node_path', ''):
+            os.makedirs(prop.data_horizon_1d_node_path, exist_ok=True)
+
+        if not getattr(prop, 'data_horizon_1d_pair_path', '') and '1d_horizon_pair_dir' in dir_params:
+            prop.data_horizon_1d_pair_path = os.path.join(
+                prop.path,
+                dir_params['data_dir'],
+                dir_params['skill_dir'],
+                dir_params['1d_pair_dir'],
+                dir_params['1d_horizon_pair_dir'],
+            )
+        if getattr(prop, 'data_horizon_1d_pair_path', ''):
+            os.makedirs(prop.data_horizon_1d_pair_path, exist_ok=True)
+
+        if not getattr(prop, 'om_files', '') and 'om_dir' in dir_params:
+            prop.om_files = os.path.join(
+                prop.path,
+                dir_params['data_dir'],
+                dir_params['visual_dir'],
+                dir_params['om_dir'],
+            )
+        if getattr(prop, 'om_files', ''):
+            os.makedirs(prop.om_files, exist_ok=True)
+
     def _prepare_all_obs_and_model(p):
         """Stage 1 + Stage 2: ensure ALL obs .ctl/.obs files across every
         variable in ``p.var_list`` first, then ensure ALL model .ctl/.prd
@@ -2304,12 +2350,22 @@ def get_skill(prop, logger):
     # Variable processing runs sequentially here. Variable parallelism
     # is handled inside get_node_ofs (which loads the model once and
     # dispatches variable extraction in parallel).
+    want_horizon_skill = bool(getattr(prop, 'horizonskill', False))
     try:
-        station_ctl_by_var, ofs_ctl_by_var = _prepare_all_obs_and_model(prop)
-        for variable in prop.var_list:
-            _skill_for_variable(
-                variable, prop, station_ctl_by_var, ofs_ctl_by_var
-            )
+        # Standard 1D .obs/.prd/.int extraction and pairing must run with
+        # horizonskill disabled on prop so get_node_ofs writes normal
+        # nowcast/forecast_b .prd files first; horizon cycle extraction runs
+        # below via do_horizon_skill.make_horizon_series() (which sets
+        # whichcast='forecast_a' on its per-cycle copy).
+        prop.horizonskill = False
+        try:
+            station_ctl_by_var, ofs_ctl_by_var = _prepare_all_obs_and_model(prop)
+            for variable in prop.var_list:
+                _skill_for_variable(
+                    variable, prop, station_ctl_by_var, ofs_ctl_by_var
+                )
+        finally:
+            prop.horizonskill = want_horizon_skill
 
         # Now collect forecast horizon time series, if ya want!
         if (prop.horizonskill and

@@ -1055,7 +1055,13 @@ def _ensure_all_variables_ready(prop, logger):
 
     for cast in prop.whichcasts:
         c_low = cast.lower()
-        cast_needed = all_casts_needed
+        # Forecast-horizon (-hs) runs inside get_skill() for forecast_b and its
+        # per-cycle outputs are not tracked as _pair.int files, so always invoke
+        # get_skill() for forecast_b when horizonskill is enabled (even on a
+        # warm cache where _pair.int files already exist).
+        cast_needed = all_casts_needed or (
+            c_low == 'forecast_b' and bool(getattr(prop, 'horizonskill', False))
+        )
         for variable in prop.var_list:
             parsed_ctl = ctl_by_var.get(variable)
             if parsed_ctl is None:
