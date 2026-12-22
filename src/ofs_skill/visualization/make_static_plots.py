@@ -60,6 +60,11 @@ def combine_obs_across_casts(now_fores_paired, prop):
     for i in range(len(now_fores_paired)):
         obs_df = pd.concat([obs_df, now_fores_paired[i]], ignore_index=True)
         obs_df = obs_df.drop_duplicates(subset=['DateTime'], ignore_index=True)
+        obs_df = (
+            obs_df.drop_duplicates(subset=['DateTime'])
+            .sort_values('DateTime', kind='mergesort')
+            .reset_index(drop=True)
+            )
         if 'nowcast' in prop.whichcasts and 'forecast_a' in prop.whichcasts:
             pass
         else:

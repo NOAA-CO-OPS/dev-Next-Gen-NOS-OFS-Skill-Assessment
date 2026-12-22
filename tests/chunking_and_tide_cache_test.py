@@ -366,6 +366,7 @@ def test_tide_cache_negative_result_skips_repeat_api_calls(tmp_path, tide_logger
             'tidal_station_name': None,
             'tidal_station_distance': None,
             'used_datum': None,
+            'fetch_status': 'no_predictions',
         }
 
     with patch(
@@ -640,3 +641,212 @@ def test_get_skill_cold_start_builds_obs_and_model_before_horizon_skill(
         'make_horizon_series',
         'merge_obs_series_scalar',
     ]
+
+
+def test_tide_cache_skips_writing_on_failed_or_incomplete_fetch(tmp_path, tide_logger):
+    """HTTP failures and partial multi-chunk responses are not cached as empty or ok."""
+    w_start = datetime(2026, 1, 1, 0, 0)
+    w_end = datetime(2026, 3, 15, 0, 0)
+    prop = SimpleNamespace(
+        ofs='cbofs',
+        datum='MLLW',
+        data_skill_1d_pair_path=str(tmp_path),
+    )
+    tide_csv = tmp_path / '8574680_cbofs_tide.csv'
+    attempt = {'n': 0}
+
+    def _flaky_fetch(s_dt, e_dt, p, stn_id, _lg):
+        attempt['n'] += 1
+        if attempt['n'] == 1:
+            # Simulates all 30-day chunks failing with HTTP 403
+            return None, {
+                'tidal_station_id': None,
+                'tidal_station_name': None,
+                'tidal_station_distance': None,
+                'used_datum': None,
+                'fetch_status': 'error',
+            }
+        if attempt['n'] == 2:
+            # Simulates middle 30-day chunk failing (Jan 31 -> Mar 2 missing)
+            head = _tide_frame(s_dt, datetime(2026, 1, 31, 0, 0))
+            tail = _tide_frame(datetime(2026, 3, 2, 0, 0), e_dt)
+            partial = pd.concat([head, tail], ignore_index=True)
+            partial.attrs['complete'] = False
+            return partial, {
+                'tidal_station_id': stn_id,
+                'tidal_station_name': 'Baltimore',
+                'tidal_station_distance': 0.0,
+                'used_datum': p.datum,
+                'fetch_status': 'incomplete',
+            }
+        return _tide_frame(s_dt, e_dt), {
+            'tidal_station_id': stn_id,
+            'tidal_station_name': 'Baltimore',
+            'tidal_station_distance': 0.0,
+            'used_datum': p.datum,
+            'fetch_status': 'ok',
+        }
+
+    with patch(
+        'ofs_skill.skill_assessment.metrics_paired_one_d.get_station_tidal_data',
+        side_effect=_flaky_fetch,
+    ):
+        # Attempt 1: total failure -> not cached as empty
+        df1, _ = load_or_fetch_tidal_predictions(
+            w_start, w_end, prop, '8574680', tide_logger
+        )
+        assert df1 is None
+        assert not tide_csv.exists()
+
+        # Attempt 2: partial 2-of-3 chunks -> returned in memory, not cached as ok
+        df2, _ = load_or_fetch_tidal_predictions(
+            w_start, w_end, prop, '8574680', tide_logger
+        )
+        assert df2 is not None
+        assert not tide_csv.exists()
+
+        # Attempt 3: full recovery -> cached as ok; Attempt 4 hits cache
+        df3, _ = load_or_fetch_tidal_predictions(
+            w_start, w_end, prop, '8574680', tide_logger
+        )
+        assert df3 is not None and tide_csv.is_file()
+        df4, _ = load_or_fetch_tidal_predictions(
+            w_start, w_end, prop, '8574680', tide_logger
+        )
+        assert len(df4) == len(df3)
+        assert attempt['n'] == 3
+
+
+@pytest.mark.parametrize('fail_batch_idx', [0, 1])
+def test_failed_batch_skips_remaining_batches_and_omits_manifest(
+    tmp_path, monkeypatch, fail_batch_idx
+):
+    """A batch read failure skips remaining batches for that variable and omits manifest stamps."""
+    _setup_chunk_workspace(tmp_path)
+    prop = _make_model_prop(tmp_path)
+    t0 = datetime(2026, 3, 1, 0, 0)
+    files = ['b1.nc', 'b2.nc', 'b3.nc']
+    ds_by_file = {
+        fname: _station_chunk_ds(t0 + timedelta(minutes=30 * idx), 5, 1.0 + idx, fname)
+        for idx, fname in enumerate(files)
+    }
+
+    node_dir = tmp_path / 'data' / 'model' / '1d_node'
+    node_dir.mkdir(parents=True, exist_ok=True)
+    prd_path = node_dir / '8443970_necofs_wl_0_nowcast_stations_model.prd'
+    prd_path.write_text('PREEXISTING_STALE_LINE\n', encoding='utf-8')
+    stale_sig = cache_manifest.run_signature(
+        prop, variable='water_level', extra={'whichcast': 'nowcast'}
+    )
+    cache_manifest.record_artifact(str(prd_path), stale_sig, str(node_dir), None)
+
+    call_count = {'n': 0}
+    orig_fmt_wl = gno.format_waterlevel
+
+    def _flaky_format_wl(*args, **kwargs):
+        idx = call_count['n']
+        call_count['n'] += 1
+        if idx == fail_batch_idx:
+            raise OSError(f'simulated read failure on batch {idx + 1}')
+        return orig_fmt_wl(*args, **kwargs)
+
+    monkeypatch.setattr(gno, 'utils', _make_fake_utils_ns(chunk_size=1))
+    monkeypatch.setattr(gno, 'parameter_validation', lambda *a, **k: None)
+    monkeypatch.setattr(gno, 'list_of_dir', lambda *a, **k: ['d'])
+    monkeypatch.setattr(gno, 'list_of_files_func', lambda *a, **k: files)
+    monkeypatch.setattr(gno, 'intake_model', lambda fl, *a, **k: ds_by_file[fl[0]])
+    monkeypatch.setattr(gno, 'get_datum_offset_func', lambda *a, **k: 0.0)
+    monkeypatch.setattr(gno, 'report_datums', lambda *a, **k: None)
+    monkeypatch.setattr(gno, 'format_waterlevel', _flaky_format_wl)
+    monkeypatch.setattr(
+        gno,
+        'get_parallel_config',
+        lambda *a, **k: {
+            'parallel_variables': False,
+            'parallel_stations': False,
+            'parallel_extract_slots': 1,
+        },
+    )
+
+    gno.get_node_ofs(prop, logging.getLogger('batch_fail_test'))
+
+    # Remaining batches after fail_batch_idx must have been skipped
+    assert call_count['n'] == fail_batch_idx + 1
+    assert not cache_manifest.artifact_is_fresh(str(prd_path), stale_sig)
+    if fail_batch_idx == 0:
+        # Batch 2 & 3 never appended headerless rows onto the preexisting file
+        assert prd_path.read_text(encoding='utf-8') == 'PREEXISTING_STALE_LINE\n'
+    else:
+        # Batch 1 wrote 1 header + 5 rows; Batch 3 was skipped
+        assert len(prd_path.read_text(encoding='utf-8').splitlines()) == 6
+
+
+def test_parallel_station_failure_marks_variable_failed_and_omits_manifest(
+    tmp_path, monkeypatch
+):
+    """A failure in parallel_stations marks the variable failed and drops all its manifest stamps."""
+    ctl_dir = tmp_path / 'control_files'
+    ctl_dir.mkdir(parents=True, exist_ok=True)
+    (ctl_dir / 'necofs_wl_station.ctl').write_text(
+        '8443970 Boston CO-OPS\n8447930 WoodsHole CO-OPS\n', encoding='utf-8'
+    )
+    (ctl_dir / 'necofs_wl_model_station.ctl').write_text(
+        '0 0 42.35 -71.05 8443970 0.0\n1 0 41.52 -70.67 8447930 0.0\n',
+        encoding='utf-8',
+    )
+
+    prop = _make_model_prop(tmp_path)
+    t0 = datetime(2026, 3, 1, 0, 0)
+
+    def _two_station_ds(start: datetime, fname: str):
+        times = [start + timedelta(minutes=6 * k) for k in range(5)]
+        return xr.Dataset(
+            data_vars={
+                'zeta': (('time', 'station'), np.ones((5, 2), dtype=float)),
+                'filename': ('time', [fname] * 5),
+            },
+            coords={'time': np.array(times, dtype='datetime64[ns]')},
+        )
+
+    ds_by_file = {
+        'b1.nc': _two_station_ds(t0, 'b1.nc'),
+        'b2.nc': _two_station_ds(t0 + timedelta(minutes=30), 'b2.nc'),
+    }
+    calls = []
+    orig_fmt_wl = gno.format_waterlevel
+
+    def _station1_fails(prop_l, model, ctl, mvar, idx, lg, precomputed=None):
+        calls.append(idx)
+        if idx == 1:
+            raise RuntimeError('simulated parallel station failure')
+        return orig_fmt_wl(prop_l, model, ctl, mvar, idx, lg, precomputed=precomputed)
+
+    monkeypatch.setattr(gno, 'utils', _make_fake_utils_ns(chunk_size=1))
+    monkeypatch.setattr(gno, 'parameter_validation', lambda *a, **k: None)
+    monkeypatch.setattr(gno, 'list_of_dir', lambda *a, **k: ['d'])
+    monkeypatch.setattr(gno, 'list_of_files_func', lambda *a, **k: ['b1.nc', 'b2.nc'])
+    monkeypatch.setattr(gno, 'intake_model', lambda fl, *a, **k: ds_by_file[fl[0]])
+    monkeypatch.setattr(gno, 'get_datum_offset_func', lambda *a, **k: 0.0)
+    monkeypatch.setattr(gno, 'report_datums', lambda *a, **k: None)
+    monkeypatch.setattr(gno, 'format_waterlevel', _station1_fails)
+    monkeypatch.setattr(
+        gno,
+        'get_parallel_config',
+        lambda *a, **k: {
+            'parallel_variables': False,
+            'parallel_stations': True,
+            'parallel_extract_slots': 1,
+        },
+    )
+
+    gno.get_node_ofs(prop, logging.getLogger('par_stn_fail_test'))
+
+    # Batch 2 was skipped after Batch 1's parallel station failure (only 2 station calls total)
+    assert len(calls) == 2
+    sig = cache_manifest.run_signature(
+        prop, variable='water_level', extra={'whichcast': 'nowcast'}
+    )
+    prd0 = tmp_path / 'data' / 'model' / '1d_node' / '8443970_necofs_wl_0_nowcast_stations_model.prd'
+    prd1 = tmp_path / 'data' / 'model' / '1d_node' / '8447930_necofs_wl_1_nowcast_stations_model.prd'
+    assert not cache_manifest.artifact_is_fresh(str(prd0), sig)
+    assert not cache_manifest.artifact_is_fresh(str(prd1), sig)

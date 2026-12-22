@@ -2250,6 +2250,52 @@ def get_node_ofs(prop, logger, model_dataset=None):
     pending_prd_stamps: dict[str, dict] = {}
     failed_prd_paths: set[str] = set()
     started_variables: set[str] = set()
+    failed_variables: set[str] = set()
+    var_prd_paths: dict[str, set[str]] = {}
+
+    def _mark_variable_failed(
+        variable_name: str,
+        ofs_ctlfile_obj=None,
+        name_var_short: str | None = None,
+        prop_obj=None,
+    ) -> None:
+        """Mark ``variable_name`` failed so remaining batches skip it and its
+        ``.prd`` files are excluded from the cache manifest."""
+        candidate_paths: set[str] = set()
+        if (
+            ofs_ctlfile_obj is not None
+            and name_var_short is not None
+            and prop_obj is not None
+            and not (
+                getattr(prop_obj, 'horizonskill', False)
+                and prop_obj.whichcast == 'forecast_a'
+            )
+        ):
+            for idx in range(len(ofs_ctlfile_obj[1])):
+                if prop_obj.whichcast == 'forecast_a':
+                    candidate_paths.add(
+                        f'{prop_obj.data_model_1d_node_path}'
+                        f'/{ofs_ctlfile_obj[4][idx]}_'
+                        f'{prop_obj.ofs}_{name_var_short}_'
+                        f'{ofs_ctlfile_obj[1][idx]}_'
+                        f'{prop_obj.whichcast}_{prop_obj.forecast_hr}_'
+                        f'{prop_obj.ofsfiletype}_model.prd'
+                    )
+                else:
+                    candidate_paths.add(
+                        f'{prop_obj.data_model_1d_node_path}/'
+                        f'{ofs_ctlfile_obj[4][idx]}_'
+                        f'{prop_obj.ofs}_'
+                        f'{name_var_short}_{ofs_ctlfile_obj[1][idx]}'
+                        f'_{prop_obj.whichcast}_'
+                        f'{prop_obj.ofsfiletype}_model.prd'
+                    )
+        with prd_stamp_lock:
+            failed_variables.add(variable_name)
+            tracked = var_prd_paths.get(variable_name, set())
+            for bad_path in candidate_paths | tracked:
+                failed_prd_paths.add(bad_path)
+                pending_prd_stamps.pop(bad_path, None)
 
     for chunk_idx, chunk_list in enumerate(file_chunks):
         if model_dataset is not None:
@@ -2492,7 +2538,17 @@ def get_node_ofs(prop, logger, model_dataset=None):
 
         def _extract_variable(variable, prop_local):
             """Process a single variable — extractable for parallel dispatch."""
+            with prd_stamp_lock:
+                if variable in failed_variables:
+                    logger.warning(
+                        '[%s] skipping chunk %d because an earlier batch failed',
+                        variable,
+                        chunk_idx + 1,
+                    )
+                    return
             logger.info('[%s] thread started, reading obs ctl file', variable)
+            ofs_ctlfile = None
+            name_conventions = None
             try:
                 name_conventions = name_convent(variable)
                 if not prop_local.user_input_location:
@@ -2725,10 +2781,15 @@ def get_node_ofs(prop, logger, model_dataset=None):
                             prop_local, variable=variable, extra=prd_extra
                         )
                         with prd_stamp_lock:
-                            if prd_path not in failed_prd_paths:
+                            var_prd_paths.setdefault(variable, set()).add(prd_path)
+                            if (
+                                variable not in failed_variables
+                                and prd_path not in failed_prd_paths
+                            ):
                                 pending_prd_stamps[prd_path] = prd_sig
                     else:
                         with prd_stamp_lock:
+                            var_prd_paths.setdefault(variable, set()).add(prd_path)
                             failed_prd_paths.add(prd_path)
                             pending_prd_stamps.pop(prd_path, None)
 
@@ -2762,6 +2823,7 @@ def get_node_ofs(prop, logger, model_dataset=None):
                                     logger,
                                 )
                             )
+                        station_failed = False
                         for f in futures:
                             try:
                                 datum_offset, model_station = f.result()
@@ -2770,7 +2832,16 @@ def get_node_ofs(prop, logger, model_dataset=None):
                                 if model_station is not None:
                                     model_stations.append(model_station)
                             except Exception as ex:
+                                station_failed = True
                                 logger.error('Station processing failed for %s: %s', variable, ex)
+                        if station_failed:
+                            _mark_variable_failed(
+                                variable,
+                                ofs_ctlfile,
+                                name_conventions[0],
+                                prop_local,
+                            )
+                            return
                 else:
                     logger.info(
                         'Processing %d stations sequentially for %s '
@@ -2831,13 +2902,29 @@ def get_node_ofs(prop, logger, model_dataset=None):
                         datum_offsets = [model_stations, datum_offsets]
                         report_datums(prop_local, datum_offsets, logger)
 
-            except FileNotFoundError:
-                logger.warning(
-                    'No control file for %s was written because '
-                    'no model stations matched observation stations.',
-                    variable,
-                )
+            except FileNotFoundError as ex:
+                if ofs_ctlfile is None:
+                    logger.warning(
+                        'No control file for %s was written because '
+                        'no model stations matched observation stations.',
+                        variable,
+                    )
+                else:
+                    _mark_variable_failed(
+                        variable,
+                        ofs_ctlfile,
+                        name_conventions[0] if name_conventions else None,
+                        prop_local,
+                    )
+                    logger.error('Error happened when process %s - %s', variable, str(ex))
+                    logger.error('Full traceback:\n%s', traceback.format_exc())
             except Exception as ex:
+                _mark_variable_failed(
+                    variable,
+                    ofs_ctlfile,
+                    name_conventions[0] if name_conventions else None,
+                    prop_local,
+                )
                 logger.error('Error happened when process %s - %s', variable, str(ex))
                 logger.error('Full traceback:\n%s', traceback.format_exc())
             finally:
@@ -2915,10 +3002,18 @@ def get_node_ofs(prop, logger, model_dataset=None):
             del model
             gc.collect()
 
-    # Record manifest entries once after all chunks complete so a skipped
-    # trailing chunk never drops manifest stamps and worker threads never
-    # race on rewriting .ofs_cache_manifest.json.
+    # Drop any prior manifest entries for .prd files belonging to failed
+    # variables/stations, and record manifest entries once after all chunks
+    # complete for variables that succeeded across every loaded batch.
+    for bad_prd_path in failed_prd_paths:
+        cache_manifest.forget_artifact(
+            bad_prd_path,
+            prop.data_model_1d_node_path,
+            logger,
+        )
     for prd_path, prd_sig in pending_prd_stamps.items():
+        if prd_path in failed_prd_paths:
+            continue
         cache_manifest.record_artifact(
             prd_path,
             prd_sig,

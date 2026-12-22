@@ -31,6 +31,10 @@ _MIN_DATA_POINTS = 5
 # tide-prediction CSV spans a requested [start_dt, end_dt] window.
 _TIDE_CACHE_EDGE_TOLERANCE = pd.Timedelta(minutes=12)
 
+# Maximum internal timestamp spacing allowed when certifying a freshly fetched
+# tidal prediction series as complete (guards against a dropped 30-day chunk).
+_TIDE_CACHE_MAX_INTERNAL_GAP = pd.Timedelta(hours=2)
+
 _TIDE_META_COLS = (
     'tidal_station_id',
     'tidal_station_name',
@@ -266,19 +270,69 @@ def load_or_fetch_tidal_predictions(
     fetched_df, tidal_info_fetched = fetch_fn(
         fetch_start, fetch_end, prop, station_id, logger
     )
-    if tidal_info_fetched:
-        tidal_info.update(tidal_info_fetched)
+    raw_status = None
+    if tidal_info_fetched is not None:
+        if (
+            isinstance(tidal_info_fetched, dict)
+            and 'fetch_status' in tidal_info_fetched
+        ):
+            raw_status = tidal_info_fetched.get('fetch_status')
+        else:
+            raw_status = getattr(tidal_info_fetched, 'fetch_status', None)
+        for key in (
+            'tidal_station_id',
+            'tidal_station_name',
+            'tidal_station_distance',
+            'used_datum',
+        ):
+            if key in tidal_info_fetched:
+                tidal_info[key] = tidal_info_fetched[key]
 
     has_predictions = fetched_df is not None and len(fetched_df) > 0
+    df_complete_attr = (
+        bool(getattr(fetched_df, 'attrs', {}).get('complete', True))
+        if has_predictions
+        else False
+    )
     if has_predictions:
         fetched_df = fetched_df.copy()
         fetched_df['DateTime'] = _naive_series(fetched_df['DateTime'])
 
-    if tide_csv_path:
+    if raw_status is None:
+        if has_predictions:
+            fetch_status = 'ok' if df_complete_attr else 'incomplete'
+        else:
+            fetch_status = 'unknown'
+    else:
+        fetch_status = str(raw_status).strip().lower()
+        if has_predictions and not df_complete_attr and fetch_status == 'ok':
+            fetch_status = 'incomplete'
+
+    can_cache_ok = False
+    if has_predictions and fetch_status == 'ok':
+        valid_dt = fetched_df['DateTime'].dropna()
+        if not valid_dt.empty:
+            fs_ts = _naive_ts(fetch_start)
+            fe_ts = _naive_ts(fetch_end)
+            spans_window = bool(
+                valid_dt.min() <= fs_ts + _TIDE_CACHE_EDGE_TOLERANCE
+                and valid_dt.max() >= fe_ts - _TIDE_CACHE_EDGE_TOLERANCE
+            )
+            diffs = valid_dt.sort_values().diff().dropna()
+            no_chunk_hole = bool(
+                diffs.empty or diffs.max() <= _TIDE_CACHE_MAX_INTERNAL_GAP
+            )
+            can_cache_ok = spans_window and no_chunk_hole
+
+    # Cache 'empty' only when CO-OPS explicitly reported no predictions, and
+    # cache 'ok' only when every chunk succeeded across the full fetch window.
+    can_cache_empty = (not has_predictions) and (fetch_status == 'no_predictions')
+
+    if tide_csv_path and (can_cache_ok or can_cache_empty):
         tmp_path = f'{tide_csv_path}.{os.getpid()}.{threading.get_ident()}.tmp'
         try:
             os.makedirs(os.path.dirname(tide_csv_path) or '.', exist_ok=True)
-            if has_predictions:
+            if can_cache_ok:
                 tide_save_df = fetched_df.copy()
                 tide_save_df['tidal_station_id'] = tidal_info.get('tidal_station_id')
                 tide_save_df['tidal_station_name'] = tidal_info.get('tidal_station_name')
@@ -309,7 +363,7 @@ def load_or_fetch_tidal_predictions(
             os.replace(tmp_path, tide_csv_path)
             logger.debug(
                 'Saved tidal cache (%s) to %s for reuse.',
-                'ok' if has_predictions else 'empty',
+                'ok' if can_cache_ok else 'empty',
                 tide_csv_path,
             )
         except Exception as ex:
@@ -319,6 +373,14 @@ def load_or_fetch_tidal_predictions(
                     os.remove(tmp_path)
             except OSError:
                 pass
+    elif tide_csv_path:
+        logger.info(
+            'Skipping tidal cache write for station %s (status=%s, '
+            'has_predictions=%s); subsequent calls will retry the API.',
+            station_id,
+            fetch_status,
+            has_predictions,
+        )
 
     if not has_predictions:
         return None, tidal_info
