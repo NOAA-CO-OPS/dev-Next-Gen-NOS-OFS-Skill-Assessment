@@ -521,6 +521,38 @@ def _close_cached_model(prop):
         gc.collect()
 
 
+def _model_ctl_path(prop, name_var: str) -> str:
+    """Return the on-disk model control file path for ``name_var``."""
+    if prop.ofsfiletype == 'fields':
+        return os.path.join(
+            prop.control_files_path, f'{prop.ofs}_{name_var}_model.ctl'
+        )
+    return os.path.join(
+        prop.control_files_path, f'{prop.ofs}_{name_var}_model_station.ctl'
+    )
+
+
+def _parse_ofs_ctl_path(ctl_path: str, name_var: str, logger):
+    """Parse an existing model control file without triggering get_node_ofs."""
+    try:
+        if os.path.getsize(ctl_path) > 0:
+            with open(ctl_path, encoding='utf-8') as file:
+                read_ofs_ctl_file = file.read()
+                lines = strip_model_ctl_header(read_ofs_ctl_file.split('\n'))
+                lines = [x for x in lines if x != '']
+                lines = [i.split(' ') for i in lines]
+                lines = [list(filter(None, i)) for i in lines]
+
+                nodes = [int(i) for i in np.array(lines)[:, 0]]
+                depths = [int(i) for i in np.array(lines)[:, 1]]
+                shifts = [float(i) for i in np.array(lines)[:, -1]]
+                ids = [str(i) for i in np.array(lines)[:, -2]]
+                return lines, nodes, depths, shifts, ids
+    except FileNotFoundError:
+        logger.warning('%s model control file is missing.', name_var)
+    return None
+
+
 def ofs_ctlfile_extract(prop, name_var, logger, model_dataset=None):
     """
     Extract info from model control files. If control file does not exist,
@@ -531,54 +563,12 @@ def ofs_ctlfile_extract(prop, name_var, logger, model_dataset=None):
     model_dataset : xarray.Dataset or None
         Pre-loaded model dataset to avoid redundant intake_model() calls.
     """
+    ctl_path = _model_ctl_path(prop, name_var)
+    if not os.path.isfile(ctl_path):
+        result = get_node_ofs(prop, logger, model_dataset=model_dataset)
+        _set_cached_model(prop, result)
+    return _parse_ofs_ctl_path(ctl_path, name_var, logger)
 
-    if prop.ofsfiletype == 'fields':
-        ctl_path = os.path.join(prop.control_files_path,
-                                str(prop.ofs+'_'+name_var+'_model.ctl'))
-        if not os.path.isfile(ctl_path):
-            result = get_node_ofs(prop, logger,
-                                  model_dataset=model_dataset)
-            _set_cached_model(prop, result)
-    elif prop.ofsfiletype == 'stations':
-        ctl_path = os.path.join(prop.control_files_path,
-                            str(prop.ofs+'_'+name_var+'_model_station.ctl'))
-        if not os.path.isfile(ctl_path):
-            result = get_node_ofs(prop, logger,
-                                  model_dataset=model_dataset)
-            _set_cached_model(prop, result)
-
-    try:
-        if os.path.getsize(ctl_path) > 0:
-            with open(ctl_path, encoding='utf-8') as file:
-                read_ofs_ctl_file = file.read()
-                # Split into lines; drop the single header line, if
-                # present (legacy files have none)
-                lines = strip_model_ctl_header(read_ofs_ctl_file.split('\n'))
-                lines = [x for x in lines if x != '']
-                lines = [i.split(' ') for i in lines]
-                lines = [list(filter(None, i)) for i in lines]
-
-                nodes = np.array(lines)[:, 0]
-                nodes = [int(i) for i in nodes]
-
-                depths = np.array(lines)[:,1]
-                # this is the index of the nearest siglay to the
-                # observations station
-                depths = [int(i) for i in depths]
-
-                shifts = np.array(lines)[:, -1]
-                # this is the shift that can be applied to the ofs timeseries,
-                # for instance if there is a known bias in the model
-                shifts = [float(i) for i in shifts]
-
-                ids = np.array(lines)[:, -2]
-                ids = [str(i) for i in ids]
-
-                return lines, nodes, depths, shifts, ids
-    except FileNotFoundError:
-        logger.warning(
-            '%s model control file is missing.', name_var)
-    return None
 
 
 def prepare_series(read_station_ctl_file, read_ofs_ctl_file, prop,
@@ -678,14 +668,17 @@ def prepare_series(read_station_ctl_file, read_ofs_ctl_file, prop,
                 result = get_node_ofs(prop, logger,
                                       model_dataset=cached)
                 _set_cached_model(prop, result)
-            try:
-                ofs_df = pd.read_csv(prd_path,
-                    sep=r'\s+',
-                    header=None,
-                    skiprows=series_rows_to_skip(prd_path)
-                    )
-            except EmptyDataError:
-                return None
+            if os.path.isfile(prd_path):
+                try:
+                    ofs_df = pd.read_csv(prd_path,
+                        sep=r'\s+',
+                        header=None,
+                        skiprows=series_rows_to_skip(prd_path)
+                        )
+                except EmptyDataError:
+                    return None
+            else:
+                logger.error('%s is missing after OFS extraction', prd_path)
 
         if (
             ofs_df is not None
@@ -855,10 +848,13 @@ def _fresh_pair_int_path(prop, name_var, station_id, node, logger):
     if not covers_run_window(
             int_path, run_window[0], run_window[1], logger=logger):
         return None
+    int_extra = {'whichcast': getattr(prop, 'whichcast', None)}
+    if getattr(prop, 'whichcast', None) == 'forecast_a':
+        int_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
     pair_sig = cache_manifest.run_signature(
         prop,
         variable=_NAME_TO_VARIABLE.get(name_var, name_var),
-        extra={'whichcast': getattr(prop, 'whichcast', None)},
+        extra=int_extra,
     )
     if not cache_manifest.artifact_is_fresh(int_path, pair_sig):
         return None
@@ -1020,23 +1016,23 @@ def _process_station_pair(i, read_station_ctl_file, read_ofs_ctl_file,
             )
             out['primary'] = primary
 
-        # Write / stamp only when we rebuilt the pair. A reused file is
-        # already on disk with a matching manifest entry.
+        # Write / queue manifest stamp only when we rebuilt the pair.
+        # Actual manifest update runs sequentially on the main thread in
+        # skill() after future.result() so parallel skill_workers never
+        # race on rewriting .cache_manifest.json (especially on Windows).
         if formatted_series is not None:
             _write_int_file(int_path, name_var, formatted_series[0])
             logger.info(
                 '%s is created successfully', os.path.basename(int_path))
-            # Stamp the run signature on the paired file so a same-parameter
-            # rerun reuses it and a changed-parameter run treats it as stale.
-            # Keyed on the long variable name to match the .prd/.obs writers.
-            cache_manifest.record_artifact(
+            int_extra = {'whichcast': getattr(prop, 'whichcast', None)}
+            if getattr(prop, 'whichcast', None) == 'forecast_a':
+                int_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
+            out['_manifest_stamp'] = (
                 int_path,
                 cache_manifest.run_signature(
                     prop, variable=_NAME_TO_VARIABLE.get(name_var, name_var),
-                    extra={'whichcast': getattr(prop, 'whichcast', None)}),
-                prop.data_skill_1d_pair_path,
-                logger)
-
+                    extra=int_extra),
+            )
         # Water-level extrema (HW/LW) independent detection + ±3h pairing
         if name_var == 'wl' and prop.ofs[0] != 'l':
             mod_extrema = extract_water_level_extrema(
@@ -1215,6 +1211,11 @@ def skill(read_station_ctl_file, read_ofs_ctl_file, prop, name_var, logger):
             result = future.result()
             if result is None:
                 continue
+            stamp = result.get('_manifest_stamp')
+            if stamp is not None:
+                cache_manifest.record_artifact(
+                    stamp[0], stamp[1], prop.data_skill_1d_pair_path, logger
+                )
             _append_entry(output, result['primary'])
             if 'direction' in result:
                 _append_entry(output_dir, result['direction'])
@@ -1256,7 +1257,20 @@ def name_convent(variable):
     return name_var
 
 
-def _ensure_obs_files(read_station_ctl_file, p, name_var, logger_):
+def _run_obs_fetch(p, logger_, needs_fetch, continuation, run_window):
+    """Execute one combined observation fetch (plus straggler retry) if needed."""
+    if not needs_fetch:
+        return
+    get_station_observations(
+        p, logger_, continuation=continuation or None)
+    if continuation and run_window is not None:
+        _retry_unextended_obs(continuation, p, logger_, run_window)
+    # Freshly written .obs files must not be served from a parse of the
+    # versions that were just deleted or extended.
+    _clear_obs_frame_cache()
+
+
+def _ensure_obs_files(read_station_ctl_file, p, name_var, logger_, fetch=True):
     """Check for missing, stale or extendable .obs files; fetch if needed.
 
     Obs filenames do not encode the run window, and the obs module
@@ -1335,11 +1349,21 @@ def _ensure_obs_files(read_station_ctl_file, p, name_var, logger_):
                         continue
                 if verdict == COVERS:
                     logger_.info('%s found', obs_path)
+                elif not continue_run:
+                    # artifact_is_fresh(obs_path, obs_sig) already proved this
+                    # exact .obs file was fetched for this exact start_date_full
+                    # and end_date_full. Any missing span at the start or end
+                    # is a real provider/sensor data gap, not a leftover file
+                    # from a shorter run window.
+                    logger_.info(
+                        '%s found (provider data partially covers window; '
+                        'manifest signature matches)',
+                        obs_path,
+                    )
                 elif created_this_run(obs_path):
-                    # A file this process fetched is not "left over from
-                    # an earlier run" no matter what it covers: the
-                    # provider has no more data, and re-deleting it would
-                    # only re-fetch the identical series.
+                    # Under --Continue_Run, window keys were ignored in the
+                    # manifest check above, so only skip deletion if this
+                    # process already fetched the file itself.
                     logger_.info('%s found (fetched this run)', obs_path)
                 else:
                     logger_.warning(
@@ -1365,15 +1389,10 @@ def _ensure_obs_files(read_station_ctl_file, p, name_var, logger_):
             logger_.error(
                 '%s is missing, calling Obs Module', obs_path)
             needs_fetch = True
-    if not needs_fetch:
-        return
-    get_station_observations(
-        p, logger_, continuation=continuation or None)
-    if continuation:
-        _retry_unextended_obs(continuation, p, logger_, run_window)
-    # Freshly written .obs files must not be served from a parse of the
-    # versions that were just deleted or extended.
-    _clear_obs_frame_cache()
+    if not fetch:
+        return needs_fetch, continuation
+    _run_obs_fetch(p, logger_, needs_fetch, continuation, run_window)
+    return needs_fetch, continuation
 
 
 def _retry_unextended_obs(continuation, p, logger_, run_window):
@@ -1518,7 +1537,7 @@ def _try_prd_continuation(prd_paths, p, logger_, run_window,
     return True
 
 def _ensure_prd_files(read_ofs_ctl_file, p, name_var, logger_,
-                      cached_model=None, variable=None):
+                      cached_model=None, variable=None, extract=True):
     """Check for missing or stale .prd files, extract if needed.
     Returns the (possibly updated) cached model dataset.
 
@@ -1596,7 +1615,7 @@ def _ensure_prd_files(read_ofs_ctl_file, p, name_var, logger_,
         and prd_paths and extendable)
     if tail_attempted and _try_prd_continuation(
             prd_paths, p, logger_, run_window, variable):
-        return cached_model
+        return cached_model if extract else (cached_model, False)
 
     needs_model = False
     for prd_path in prd_paths:
@@ -1624,7 +1643,9 @@ def _ensure_prd_files(read_ofs_ctl_file, p, name_var, logger_,
                     cache_manifest.forget_artifact(
                         prd_path, p.data_model_1d_node_path, logger_)
                     needs_model = True
-            elif not cache_manifest.artifact_is_fresh(prd_path, prd_sig):
+
+            # Apply the created_this_run() guard to the manifest check
+            elif not (created_this_run(prd_path) and not tail_attempted) and not cache_manifest.artifact_is_fresh(prd_path, prd_sig):
                 # Covers the window but was built under different
                 # datum/station-owner/bins parameters -- re-extract.
                 logger_.warning(
@@ -1640,6 +1661,8 @@ def _ensure_prd_files(read_ofs_ctl_file, p, name_var, logger_,
         else:
             logger_.info('%s is missing', prd_path)
             needs_model = True
+    if not extract:
+        return cached_model, needs_model
     if needs_model:
         logger_.info('Calling OFS module for %s', p.whichcast)
         result = get_node_ofs(p, logger_, model_dataset=cached_model)
@@ -1820,59 +1843,183 @@ def get_skill(prop, logger):
         dir_params['visual_maps'])
     os.makedirs(prop.plotly_maps, exist_ok=True)
 
-    parallel_cfg = get_parallel_config(
-        logger,
-        config_file=getattr(prop, 'config_file', None),
-    )
+    if getattr(prop, 'horizonskill', False):
+        if not getattr(prop, 'visuals_horizon_path', '') and 'visual_horizon_dir' in dir_params:
+            prop.visuals_horizon_path = os.path.join(
+                prop.path,
+                dir_params['data_dir'],
+                dir_params['visual_dir'],
+                dir_params['visual_horizon_dir'],
+            )
+        if getattr(prop, 'visuals_horizon_path', ''):
+            os.makedirs(prop.visuals_horizon_path, exist_ok=True)
 
-    def _skill_for_variable(variable, p):
+        if not getattr(prop, 'data_horizon_1d_node_path', '') and 'horizon_model_dir' in dir_params:
+            prop.data_horizon_1d_node_path = os.path.join(
+                prop.path,
+                dir_params['data_dir'],
+                dir_params['model_dir'],
+                dir_params['1d_node_dir'],
+                dir_params['horizon_model_dir'],
+            )
+        if getattr(prop, 'data_horizon_1d_node_path', ''):
+            os.makedirs(prop.data_horizon_1d_node_path, exist_ok=True)
+
+        if not getattr(prop, 'data_horizon_1d_pair_path', '') and '1d_horizon_pair_dir' in dir_params:
+            prop.data_horizon_1d_pair_path = os.path.join(
+                prop.path,
+                dir_params['data_dir'],
+                dir_params['skill_dir'],
+                dir_params['1d_pair_dir'],
+                dir_params['1d_horizon_pair_dir'],
+            )
+        if getattr(prop, 'data_horizon_1d_pair_path', ''):
+            os.makedirs(prop.data_horizon_1d_pair_path, exist_ok=True)
+
+        if not getattr(prop, 'om_files', '') and 'om_dir' in dir_params:
+            prop.om_files = os.path.join(
+                prop.path,
+                dir_params['data_dir'],
+                dir_params['visual_dir'],
+                dir_params['om_dir'],
+            )
+        if getattr(prop, 'om_files', ''):
+            os.makedirs(prop.om_files, exist_ok=True)
+
+    def _prepare_all_obs_and_model(p):
+        """Stage 1 + Stage 2: ensure ALL obs .ctl/.obs files across every
+        variable in ``p.var_list`` first, then ensure ALL model .ctl/.prd
+        files across every variable in a single ``get_node_ofs`` pass.
+        """
+        # --- Stage 1: Observation .ctl and .obs for ALL variables ---
+        # station_ctl_file_extract() catches FileNotFoundError internally and
+        # returns None both for missing files and for genuinely empty (0-byte)
+        # control files, so check os.path.isfile(ctl_path) explicitly after
+        # ensure_fresh() before extracting.
+        any_obs_ctl_missing = False
+        for var_name in p.var_list:
+            nv = name_convent(var_name)
+            ctl_path = os.path.join(
+                p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
+            )
+            obs_ctl_sig = cache_manifest.run_signature(p, variable=var_name)
+            cache_manifest.ensure_fresh(
+                ctl_path, obs_ctl_sig, p.control_files_path, 'obs ctl', logger
+            )
+            if not os.path.isfile(ctl_path):
+                any_obs_ctl_missing = True
+
+        if any_obs_ctl_missing:
+            logger.info(
+                'One or more station ctl files missing/stale for %s; '
+                'creating obs ctl and .obs files for all variables.',
+                p.var_list,
+            )
+            get_station_observations(p, logger)
+            _clear_obs_frame_cache()
+
+        station_ctl_by_var = {}
+        for var_name in p.var_list:
+            nv = name_convent(var_name)
+            ctl_path = os.path.join(
+                p.control_files_path, f'{p.ofs}_{nv}_station.ctl'
+            )
+            station_ctl_by_var[var_name] = station_ctl_file_extract(ctl_path)
+
+        needs_obs_fetch = False
+        obs_continuation = {}
+        for var_name in p.var_list:
+            stn_ctl = station_ctl_by_var.get(var_name)
+            if stn_ctl is None:
+                continue
+            nv = name_convent(var_name)
+            var_needs_fetch, var_cont = _ensure_obs_files(
+                stn_ctl, p, nv, logger, fetch=False
+            )
+            needs_obs_fetch = needs_obs_fetch or var_needs_fetch
+            obs_continuation.update(var_cont)
+
+        _run_obs_fetch(
+            p,
+            logger,
+            needs_obs_fetch,
+            obs_continuation,
+            parse_run_window(p, logger),
+        )
+
+        # --- Stage 2: Model .ctl and .prd for ALL variables in ONE pass ---
+        cached_model = _get_valid_cached_model(p)
+        needs_model = False
+        ofs_ctl_by_var = {}
+        for var_name in p.var_list:
+            if station_ctl_by_var.get(var_name) is None:
+                ofs_ctl_by_var[var_name] = None
+                continue
+            nv = name_convent(var_name)
+            mctl_path = _model_ctl_path(p, nv)
+            mctl_sig = cache_manifest.run_signature(p, variable=var_name)
+            cache_manifest.ensure_fresh(
+                mctl_path, mctl_sig, p.control_files_path, 'model ctl', logger
+            )
+            if not os.path.isfile(mctl_path):
+                needs_model = True
+                ofs_ctl_by_var[var_name] = None
+            else:
+                ofs_ctl = _parse_ofs_ctl_path(mctl_path, nv, logger)
+                ofs_ctl_by_var[var_name] = ofs_ctl
+                if ofs_ctl is not None:
+                    cached_model, var_needs_model = _ensure_prd_files(
+                        ofs_ctl,
+                        p,
+                        nv,
+                        logger,
+                        cached_model=cached_model,
+                        variable=var_name,
+                        extract=False,
+                    )
+                    needs_model = needs_model or var_needs_model
+
+        if needs_model:
+            logger.info(
+                'Calling OFS module for %s across all variables: %s',
+                p.whichcast,
+                p.var_list,
+            )
+            result = get_node_ofs(p, logger, model_dataset=cached_model)
+            if result is not None:
+                cached_model = result
+                _set_cached_model(p, cached_model)
+            for var_name in p.var_list:
+                if (
+                    station_ctl_by_var.get(var_name) is not None
+                    and ofs_ctl_by_var.get(var_name) is None
+                ):
+                    nv = name_convent(var_name)
+                    ofs_ctl_by_var[var_name] = _parse_ofs_ctl_path(
+                        _model_ctl_path(p, nv), nv, logger
+                    )
+
+        return station_ctl_by_var, ofs_ctl_by_var
+    def _skill_for_variable(variable, p, station_ctl_by_var, ofs_ctl_by_var):
         """Process one variable and always emit the accounting ledger."""
         _attach_ledger_view(p, variable)
         try:
-            _skill_for_variable_body(variable, p)
+            _skill_for_variable_body(
+                variable, p, station_ctl_by_var, ofs_ctl_by_var
+            )
         finally:
             # The blank-obs-ctl early return and any exception raised
             # mid-variable must still leave the combined ledger on disk.
             _emit_ledger(p, logger)
 
-    def _skill_for_variable_body(variable, p):
+    def _skill_for_variable_body(variable, p, station_ctl_by_var, ofs_ctl_by_var):
         """Process skill assessment for a single variable."""
         name_var = name_convent(variable)
-
-        # =================================================================
-        # This will try to read the station ctl file for the given ofs and
-        # for all
-        # variables. If not found then it will create it using
-        # get_station_observations.py
-        # =================================================================
-        logger.info('Searching for the %s %s station ctl files',
-                    p.ofs, variable)
-        ctl_path = os.path.join(p.control_files_path,str(p.ofs+'_'+\
-                                name_var+'_station.ctl'))
-
-        obs_ctl_signature = cache_manifest.run_signature(p, variable=variable)
-        cache_manifest.ensure_fresh(
-            ctl_path, obs_ctl_signature, p.control_files_path,
-            'obs ctl', logger)
-
-        if os.path.isfile(ctl_path) is False:
-            logger.info(
-                'Station ctl file not found. Creating station '
-                'ctl file!. This might take a couple of minutes'
-            )
-            get_station_observations(p, logger)
-            # Building the ctl file re-fetches every station, and a
-            # signature-stale .obs is rewritten in place on the way, so
-            # no parse from before this call may be served again.
-            _clear_obs_frame_cache()
-        read_station_ctl_file = \
-            station_ctl_file_extract(ctl_path)
+        read_station_ctl_file = station_ctl_by_var.get(variable)
 
         # Reconcile the inventory against the obs ctl file so the ledger
         # explains the very first reduction too -- stations that never
-        # reach the control file (issue #224). Done from the two files
-        # rather than inside the ctl writer so it also runs on the common
-        # cached-control-file pass, where the writer never executes.
+        # reach the control file (issue #224).
         reconcile_inventory(
             getattr(p, 'station_ledger', None),
             os.path.join(
@@ -1902,44 +2049,11 @@ def get_skill(prop, logger):
             name_var)
             return
 
-        # Ensure model ctl file exists (depends on station ctl file)
-        logger.info('Searching for the %s %s model control files',
-                    p.ofs, variable)
-        cached_model = _get_valid_cached_model(p)
-        read_ofs_ctl_file = ofs_ctlfile_extract(
-            p, name_var, logger, model_dataset=cached_model
-        )  # lines, nodes, depths, shifts, ids
-        refreshed = _get_valid_cached_model(p)
-        if refreshed is not None:
-            cached_model = refreshed
-
+        read_ofs_ctl_file = ofs_ctl_by_var.get(variable)
         if read_ofs_ctl_file is None:
             logger.info('Model ctl file for %s and %s is empty.',
             p.ofs,
             name_var)
-        elif (parallel_cfg.get('parallel_workflow')
-              and read_station_ctl_file is not None):
-            # Parallel: check obs files + prd files concurrently
-            logger.info('Running obs and model checks in parallel for %s',
-                        variable)
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                obs_future = executor.submit(
-                    _ensure_obs_files, read_station_ctl_file,
-                    copy.copy(p), name_var, logger)
-                prd_future = executor.submit(
-                    _ensure_prd_files, read_ofs_ctl_file,
-                    copy.copy(p), name_var, logger, cached_model,
-                    variable)
-                obs_future.result()
-                cached_model = prd_future.result()
-                _set_cached_model(p, cached_model)
-        else:
-            # Sequential: check obs files, then prd files
-            _ensure_obs_files(read_station_ctl_file, p, name_var, logger)
-            cached_model = _ensure_prd_files(
-                read_ofs_ctl_file, p, name_var, logger, cached_model,
-                variable)
-            _set_cached_model(p, cached_model)
 
         if read_ofs_ctl_file is not None:
             skill_results = skill(
@@ -2062,9 +2176,30 @@ def get_skill(prop, logger):
     # Variable processing runs sequentially here. Variable parallelism
     # is handled inside get_node_ofs (which loads the model once and
     # dispatches variable extraction in parallel).
+    want_horizon_skill = bool(getattr(prop, 'horizonskill', False))
     try:
-        for variable in prop.var_list:
-            _skill_for_variable(variable, prop)
+        # Standard 1D .obs/.prd/.int extraction and pairing must run with
+        # horizonskill disabled on prop so get_node_ofs writes normal
+        # nowcast/forecast_b .prd files first; horizon cycle extraction runs
+        # below via do_horizon_skill.make_horizon_series() (which sets
+        # whichcast='forecast_a' on its per-cycle copy).
+        prop.horizonskill = False
+        if prop.var_list:
+            _attach_ledger_view(prop, prop.var_list[0])
+        prep_ok = False
+        try:
+            try:
+                station_ctl_by_var, ofs_ctl_by_var = _prepare_all_obs_and_model(prop)
+                prep_ok = True
+            finally:
+                if not prep_ok:
+                    _emit_ledger(prop, logger)
+            for variable in prop.var_list:
+                _skill_for_variable(
+                    variable, prop, station_ctl_by_var, ofs_ctl_by_var
+                )
+        finally:
+            prop.horizonskill = want_horizon_skill
 
         # Now collect forecast horizon time series, if ya want!
         if (prop.horizonskill and

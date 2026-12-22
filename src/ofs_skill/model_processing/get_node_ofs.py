@@ -9,12 +9,15 @@ with the time series
 """
 
 import copy
+import gc
 import logging
 import logging.config
 import math
 import os
+import re
 import sys
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,7 +26,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from ofs_skill.model_processing import do_horizon_skill_utils
+import ofs_skill.model_processing.do_horizon_skill_utils as do_horizon_skill_utils
 
 # Use new package imports - import directly from modules to avoid circular import
 from ofs_skill.model_processing.get_datum_offset import get_datum_offset as get_datum_offset_func
@@ -592,8 +595,6 @@ def _batch_extract(
         Max timesteps per ``dask.compute`` call. Smaller values trade
         more compute invocations for lower peak memory.
     """
-    import gc
-
     import dask
 
     n = len(idx_list)
@@ -714,8 +715,6 @@ def _batch_extract_multi(
         One ``(time, n_stations)`` array per entry in ``var_names``, in
         the same order.
     """
-    import gc
-
     import dask
 
     n = len(idx_list)
@@ -1836,6 +1835,8 @@ def _write_prd(path, formatted_series, name_var, prop_local, logger,
     not actually update would certify the *old* span under the new run's
     signature, and the next run would then reuse a short series.
     """
+    is_first_chunk = getattr(prop_local, 'is_first_chunk', True)
+
     if getattr(prop_local, 'continuation_prd_merge', False):
         if _datum_offset_applied(datum_offset) is False:
             logger.warning(
@@ -1854,12 +1855,13 @@ def _write_prd(path, formatted_series, name_var, prop_local, logger,
             'be re-extracted over the full window.', path)
         return False
 
-    with open(path, 'w', encoding='utf-8') as output:
-        if len(formatted_series) > 0:
+    mode = 'w' if is_first_chunk else 'a'
+    with open(path, mode, encoding='utf-8') as output:
+        if len(formatted_series) > 0 and is_first_chunk:
             output.write(series_header(name_var))
         for line in formatted_series:
             output.write(str(line) + '\n')
-    logger.info('%s created successfully', path)
+    logger.info('%s created/updated successfully', path)
     return True
 
 
@@ -1989,6 +1991,114 @@ def _all_prd_files_complete(prop_local, ofs_ctlfile, name_var,
     return True
 
 
+_STOF3D_BUNDLE_RE = re.compile(
+    r'\.(t\d{2}z)\.fields\.[^_]+_([nf]\d{3}_\d{3})\.nc$',
+    re.IGNORECASE,
+)
+
+
+def _stofs3d_fields_bundle_key(filepath: str) -> tuple[str, str, str] | None:
+    """Return ``(parent_dir, cycle_token, hr_range_token)`` for a STOFS-3D fields file."""
+    norm = str(filepath).replace('\\', '/')
+    match = _STOF3D_BUNDLE_RE.search(norm)
+    if not match:
+        return None
+    parent_dir = os.path.dirname(norm)
+    return (parent_dir, match.group(1).lower(), match.group(2).lower())
+
+
+def _split_file_chunks(
+    file_list: list[str], chunk_size: int, prop, logger
+) -> list[list[str]]:
+    """Split ``file_list`` into chunks of at most ``chunk_size`` files.
+
+    For STOFS-3D ``fields`` runs, groups files sharing the same
+    ``(directory, cycle, hour_block)`` together so a missing variable file in
+    one block never shifts later 6-variable bundles across chunk boundaries.
+    """
+    step = max(1, int(chunk_size))
+    if not file_list:
+        return []
+
+    if (
+        getattr(prop, 'ofsfiletype', None) == 'fields'
+        and getattr(prop, 'ofs', None) in ('stofs_3d_atl', 'stofs_3d_pac')
+    ):
+        bundles: list[list[str]] = []
+        key_to_bundle: dict[tuple[str, str, str], list[str]] = {}
+        for fpath in file_list:
+            bkey = _stofs3d_fields_bundle_key(fpath)
+            if bkey is not None:
+                grp = key_to_bundle.get(bkey)
+                if grp is None:
+                    grp = []
+                    key_to_bundle[bkey] = grp
+                    bundles.append(grp)
+                grp.append(fpath)
+            else:
+                bundles.append([fpath])
+
+        chunks: list[list[str]] = []
+        current: list[str] = []
+        for grp in bundles:
+            if len(grp) > step:
+                if current:
+                    chunks.append(current)
+                    current = []
+                for idx in range(0, len(grp), step):
+                    chunks.append(grp[idx : idx + step])
+                continue
+            if current and len(current) + len(grp) > step:
+                chunks.append(current)
+                current = []
+            current.extend(grp)
+        if current:
+            chunks.append(current)
+
+        if len(chunks) > 1 and logger is not None:
+            logger.info(
+                'Bundle-aligned STOFS-3D fields chunking: %d bundle(s) -> '
+                '%d chunk(s) (max %d file(s)/chunk)',
+                len(bundles),
+                len(chunks),
+                step,
+            )
+        return chunks
+
+    return [file_list[i : i + step] for i in range(0, len(file_list), step)]
+
+
+def _peek_next_chunk_start_time(next_chunk_files, prop, logger):
+    """Return the first timestamp of the next chunk so the current chunk's
+    overlapping forecast_b tail can be clipped cleanly before writing .prd.
+    """
+    for next_file in next_chunk_files:
+        probe_ds = None
+        try:
+            # Copy prop so probing doesn't mutate prop.netcdf_engine
+            probe_prop = copy.copy(prop)
+            probe_ds = intake_model([next_file], probe_prop, logger)
+            if probe_ds is None:
+                continue
+            time_name = 'ocean_time' if prop.model_source == 'roms' else 'time'
+            t_vals = probe_ds[time_name].values
+            if t_vals.size > 0:
+                return t_vals.min()
+        except Exception as exc:
+            logger.warning(
+                'Could not probe start time of next chunk file %s (%s); '
+                'trying next file in chunk.',
+                next_file, exc,
+            )
+        finally:
+            if probe_ds is not None:
+                try:
+                    probe_ds.close()
+                except Exception:
+                    pass
+    return None
+
+
 def get_node_ofs(prop, logger, model_dataset=None):
     """
     This is the final model 1d extraction function, it opens the path and looks
@@ -2068,6 +2178,20 @@ def get_node_ofs(prop, logger, model_dataset=None):
     )
     os.makedirs(prop.plotly_maps, exist_ok=True)
 
+    if (
+        getattr(prop, 'horizonskill', False)
+        and not getattr(prop, 'data_horizon_1d_node_path', '')
+        and 'horizon_model_dir' in dir_params
+    ):
+        prop.data_horizon_1d_node_path = os.path.join(
+            prop.path,
+            dir_params['data_dir'],
+            dir_params['model_dir'],
+            dir_params['1d_node_dir'],
+            dir_params['horizon_model_dir'],
+        )
+        os.makedirs(prop.data_horizon_1d_node_path, exist_ok=True)
+
     # Reformat start & end dates
     # Convert ISO format to internal format for processing
     # Use local variables to avoid modifying prop permanently
@@ -2087,8 +2211,8 @@ def get_node_ofs(prop, logger, model_dataset=None):
 
     # Lazy load the model data (or reuse pre-loaded dataset)
     if model_dataset is not None:
-        model = model_dataset
         logger.info('Using pre-loaded model dataset (skipping intake_model)')
+        file_chunks = [[]]
     else:
         if not use_custom_files:
             dir_list = list_of_dir(prop, logger)
@@ -2109,11 +2233,135 @@ def get_node_ofs(prop, logger, model_dataset=None):
                 )
                 raise SystemExit(1)
 
-        logging.info('About to start intake_scisa from get_node ...')
-        model = intake_model(list_files, prop, logger)
-        logging.info('Lazily loaded dataset complete for %s!', prop.whichcast)
+        try:
+            conf_settings = utils.Utils(_conf).read_config_section('settings', logger)
+            chunk_size = int(conf_settings.get('file_chunk_size', 120))
+        except (KeyError, AttributeError, ValueError, OSError):
+            logger.warning("Could not read 'file_chunk_size' from config; defaulting to 120.")
+            chunk_size = 120
+        file_chunks = _split_file_chunks(list_files, chunk_size, prop, logger)
 
-        if use_custom_files:
+    prop.ctl_flag = 0  # Need flag to track control file production if
+    # user_input_location == True
+    prop.cumulative_ts = 0
+    has_loaded_chunk = False
+    prev_chunk_last_time = None
+    prd_stamp_lock = threading.Lock()
+    pending_prd_stamps: dict[str, dict] = {}
+    failed_prd_paths: set[str] = set()
+    started_variables: set[str] = set()
+    failed_variables: set[str] = set()
+    var_prd_paths: dict[str, set[str]] = {}
+
+    def _mark_variable_failed(
+        variable_name: str,
+        ofs_ctlfile_obj=None,
+        name_var_short: str | None = None,
+        prop_obj=None,
+    ) -> None:
+        """Mark ``variable_name`` failed so remaining batches skip it and its
+        ``.prd`` files are excluded from the cache manifest."""
+        candidate_paths: set[str] = set()
+        if (
+            ofs_ctlfile_obj is not None
+            and name_var_short is not None
+            and prop_obj is not None
+            and not (
+                getattr(prop_obj, 'horizonskill', False)
+                and prop_obj.whichcast == 'forecast_a'
+            )
+        ):
+            for idx in range(len(ofs_ctlfile_obj[1])):
+                if prop_obj.whichcast == 'forecast_a':
+                    candidate_paths.add(
+                        f'{prop_obj.data_model_1d_node_path}'
+                        f'/{ofs_ctlfile_obj[4][idx]}_'
+                        f'{prop_obj.ofs}_{name_var_short}_'
+                        f'{ofs_ctlfile_obj[1][idx]}_'
+                        f'{prop_obj.whichcast}_{prop_obj.forecast_hr}_'
+                        f'{prop_obj.ofsfiletype}_model.prd'
+                    )
+                else:
+                    candidate_paths.add(
+                        f'{prop_obj.data_model_1d_node_path}/'
+                        f'{ofs_ctlfile_obj[4][idx]}_'
+                        f'{prop_obj.ofs}_'
+                        f'{name_var_short}_{ofs_ctlfile_obj[1][idx]}'
+                        f'_{prop_obj.whichcast}_'
+                        f'{prop_obj.ofsfiletype}_model.prd'
+                    )
+        with prd_stamp_lock:
+            failed_variables.add(variable_name)
+            tracked = var_prd_paths.get(variable_name, set())
+            for bad_path in candidate_paths | tracked:
+                failed_prd_paths.add(bad_path)
+                pending_prd_stamps.pop(bad_path, None)
+
+    for chunk_idx, chunk_list in enumerate(file_chunks):
+        if model_dataset is not None:
+            model = model_dataset
+            if not model:
+                logger.error('No model files or URLs to load in intake! Exiting...')
+                raise SystemExit(1)
+        else:
+            logger.info(f'\n========== PROCESSING CHUNK {chunk_idx + 1} OF {len(file_chunks)} ==========')
+
+            logging.info('About to start intake_scisa from get_node ...')
+            model = intake_model(chunk_list, prop, logger)
+
+            if not model:
+                logger.error('No model files or URLs to load in intake! Skipping chunk...')
+                continue
+
+            logging.info('Lazily loaded dataset complete for %s!', prop.whichcast)
+
+            # Clip overlapping forecast_b station tails at the seam before the
+            # next chunk. Each stations NetCDF file spans a multi-day forecast
+            # cycle, so chunk k overlaps chunk k+1; fields NetCDF files are
+            # single-timestep or non-overlapping lead-hour slices already
+            # filtered by list_of_files, so fields batches do not overlap.
+            if (prop.whichcast == 'forecast_b'
+                    and prop.ofsfiletype == 'stations'
+                    and chunk_idx + 1 < len(file_chunks)):
+                remaining_files = [
+                    fpath
+                    for later_chunk in file_chunks[chunk_idx + 1 :]
+                    for fpath in later_chunk
+                ]
+                next_start = _peek_next_chunk_start_time(
+                    remaining_files, prop, logger
+                )
+                if next_start is not None:
+                    time_name_clip = (
+                        'ocean_time' if prop.model_source == 'roms' else 'time'
+                    )
+                    before_len = int(model.sizes[time_name_clip])
+                    model = model.sel(
+                        {time_name_clip: model[time_name_clip] < next_start}
+                    )
+                    after_len = int(model.sizes[time_name_clip])
+                    logger.info(
+                        'Clipped forecast_b chunk %d tail at %s (%d -> %d timesteps)',
+                        chunk_idx + 1, str(next_start), before_len, after_len,
+                    )
+                    if after_len == 0:
+                        logger.warning(
+                            'Chunk %d has 0 timesteps after seam clip; skipping chunk.',
+                            chunk_idx + 1,
+                        )
+                        try:
+                            model.close()
+                        except Exception:
+                            pass
+                        continue
+
+        # Set is_first_chunk from actual loaded batches rather than list index
+        # so a skipped leading batch does not break headers, .ctl creation,
+        # datum reports, or filename-key truncation.
+        prop.is_first_chunk = not has_loaded_chunk
+        has_loaded_chunk = True
+
+        if model_dataset is None and use_custom_files and prop.is_first_chunk:
             # Check if dates of loaded model data overlap with user-input dates
             try:
                 date_overlap = has_date_overlap(
@@ -2140,471 +2388,638 @@ def get_node_ofs(prop, logger, model_dataset=None):
                     e,
                 )
 
-    if not model:
-        logger.error('No model files or URLs to load in intake! Exiting...')
-        raise SystemExit(1)
-
-    # Write filenames to CSV
-    try:
-        time_name = 'time'
-        if prop.model_source == 'roms':
-            time_name = 'ocean_time'
-        # Format time step
-        time_step = str(get_time_step(prop, logger)) + 'min'
-        serieskey = model[[time_name, 'filename']].to_dataframe()
-        # A single model file can be listed twice (e.g. one forecast_a fields
-        # file), repeating every time step; reindex below needs unique times.
-        n_dup = int(serieskey.index.duplicated().sum())
-        if n_dup:
-            logger.info('Filename key: dropping %d repeated model time step(s).', n_dup)
-            serieskey = serieskey[~serieskey.index.duplicated(keep='first')]
-        full_date_range = pd.date_range(
-            start=serieskey.index.min(), end=serieskey.index.max(), freq=time_step
-        )
-        serieskey = serieskey.reindex(full_date_range)
-        # Write 'key' that lists all model files used to construct
-        # time series
-        logger.info('Writing model time series filename key!')
-        filename = f'{prop.ofs}_{prop.whichcast}_filename_key.csv'
-        filepath = Path(os.path.join(prop.data_model_1d_node_path,
-                                     filename)).as_posix()
-        if (getattr(prop, 'continuation_prd_merge', False)
-                and os.path.isfile(filepath)):
-            # A continuation pass only loaded the tail's model files, so
-            # writing this key wholesale would drop every filename the
-            # earlier run recorded -- and the plot-side merge would then
-            # lose the hover text for the whole head of the series.
-            serieskey = _merge_filename_key(filepath, serieskey, logger)
-        serieskey.to_csv(filepath, index_label='DateTime')
-    except KeyError:
-        # Expected whenever a cached/pre-loaded dataset is reused: the
-        # filename bookkeeping variable is dropped during resampling,
-        # and the key CSV was already written on the first load. Not an
-        # error — at ERROR level this repeated on every extraction pass.
-        logger.info('No filename variable in the model dataset (typical '
-                    'for a cached/pre-loaded dataset); skipping the '
-                    'filename time series key.')
-    except Exception as ex:
-        logger.error('Error writing model time series filename ' 'key: %s', ex)
-
-    # Check for time gaps caused by missing model output files.
-    # If there is a gap, resample data to the correct time step and add nans
-    # to fill gap
-    isgap = find_time_gaps(prop, model, logger)
-    if isgap:  # Resample if time gap
-        logger.info('Preserving model time series gaps as nans...')
-        # xarray.resample requires a monotonic index; sort defensively in
-        # case upstream concat left the time axis out of order (forecast_b).
-        time_name = 'ocean_time' if prop.model_source == 'roms' else 'time'
-        time_vals = model[time_name].values
-        if time_vals.size > 1 and not np.all(np.diff(time_vals) > np.timedelta64(0)):
-            logger.warning('Time axis was non-monotonic before resample; sorting.')
-            model = model.sortby(time_name)
-        # Resample only the time-varying data vars. The default
-        # Dataset.resample(...).asfreq() touches every variable in the
-        # dataset, including static mesh vars (lon, lat, lonc, latc,
-        # siglay, h) that intake's nested-combine replicated along the
-        # time dim during multi-file concat. Materializing those across
-        # 316 NECOFS files costs ~20 min per whichcast. Splitting the
-        # dataset and resampling only data_vars that actually depend on
-        # time avoids that cost; static vars are re-attached unchanged.
-        model = _resample_time_vars_only(model, time_name, time_step, logger)
-        logger.info('Resample complete on a %s time axis.', prop.model_source)
-
-    logger.info(
-        'Dispatching variable processing for: %s',
-        list(prop.var_list),
-    )
-
-    prop.ctl_flag = 0  # Need flag to track control file production if
-    # user_input_location == True
-
-    def _extract_variable(variable, prop_local):
-        """Process a single variable — extractable for parallel dispatch."""
-        logger.info('[%s] thread started, reading obs ctl file', variable)
+        # Write filenames to CSV
         try:
-            name_conventions = name_convent(variable)
-            if not prop_local.user_input_location:
-                control_file = (
-                    f'{prop_local.control_files_path}/{prop_local.ofs}_'
-                    f'{name_conventions[0]}_station.ctl'
-                )
-                if os.path.isfile(control_file) is False:
-                    logger.info(
-                        '%s is not found. If not providing a custom XY '
-                        'input file, then an observation control file '
-                        'must be present! Exiting...',
-                        control_file,
-                    )
+            time_name = 'time'
+            if prop.model_source == 'roms':
+                time_name = 'ocean_time'
+            # Format time step
+            time_step = str(get_time_step(prop, logger)) + 'min'
+            serieskey = model[[time_name, 'filename']].to_dataframe()
+            # A single model file can be listed twice (e.g. one forecast_a fields
+            # file), repeating every time step; reindex below needs unique times.
+            n_dup = int(serieskey.index.duplicated().sum())
+            if n_dup:
+                logger.info('Filename key: dropping %d repeated model time step(s).', n_dup)
+                serieskey = serieskey[~serieskey.index.duplicated(keep='first')]
+            key_start = serieskey.index.min()
+            step_td_key = pd.Timedelta(minutes=get_time_step(prop, logger))
+            if (
+                prev_chunk_last_time is not None
+                and pd.notna(key_start)
+                and key_start > prev_chunk_last_time + step_td_key
+            ):
+                key_start = prev_chunk_last_time + step_td_key
+            full_date_range = pd.date_range(
+                start=key_start, end=serieskey.index.max(), freq=time_step
+            )
+            serieskey = serieskey.reindex(full_date_range)
+            # Write 'key' that lists all model files used to construct
+            # time series
+            logger.info('Writing model time series filename key!')
+            filename = f'{prop.ofs}_{prop.whichcast}_filename_key.csv'
+            filepath = Path(os.path.join(prop.data_model_1d_node_path,
+                                         filename)).as_posix()
+            if (
+                (getattr(prop, 'continuation_prd_merge', False) or not prop.is_first_chunk)
+                and os.path.isfile(filepath)
+            ):
+                # A continuation pass (or a subsequent chunk) only loaded part
+                # of the window's model files; merge with the existing key on
+                # disk and rewrite once so earlier rows are neither dropped nor
+                # duplicated.
+                serieskey = _merge_filename_key(filepath, serieskey, logger)
 
-                if os.path.isfile(control_file) and os.path.getsize(control_file) > 0: # Gets size of obs ctl file!
-                    ofs_ctlfile = ofs_ctlfile_extract(
-                        prop_local, name_conventions[0], model, logger
+            serieskey.to_csv(filepath, index_label='DateTime')
+        except KeyError:
+            # Expected whenever a cached/pre-loaded dataset is reused: the
+            # filename bookkeeping variable is dropped during resampling,
+            # and the key CSV was already written on the first load. Not an
+            # error — at ERROR level this repeated on every extraction pass.
+            logger.info('No filename variable in the model dataset (typical '
+                        'for a cached/pre-loaded dataset); skipping the '
+                        'filename time series key.')
+        except Exception as ex:
+            logger.error('Error writing model time series filename ' 'key: %s', ex)
+
+        # Check for time gaps caused by missing model output files.
+        # If there is a gap, resample data to the correct time step and add nans
+        # to fill gap
+        isgap = find_time_gaps(prop, model, logger)
+        if isgap:  # Resample if time gap
+            logger.info('Preserving model time series gaps as nans...')
+            # xarray.resample requires a monotonic index; sort defensively in
+            # case upstream concat left the time axis out of order (forecast_b).
+            time_name = 'ocean_time' if prop.model_source == 'roms' else 'time'
+            time_vals = model[time_name].values
+            if time_vals.size > 1 and not np.all(np.diff(time_vals) > np.timedelta64(0)):
+                logger.warning('Time axis was non-monotonic before resample; sorting.')
+                model = model.sortby(time_name)
+            # Resample only the time-varying data vars. The default
+            # Dataset.resample(...).asfreq() touches every variable in the
+            # dataset, including static mesh vars (lon, lat, lonc, latc,
+            # siglay, h) that intake's nested-combine replicated along the
+            # time dim during multi-file concat. Materializing those across
+            # 316 NECOFS files costs ~20 min per whichcast. Splitting the
+            # dataset and resampling only data_vars that actually depend on
+            # time avoids that cost; static vars are re-attached unchanged.
+            model = _resample_time_vars_only(model, time_name, time_step, logger)
+            logger.info('Resample complete on a %s time axis.', prop.model_source)
+
+        # Fill any missing model timesteps that fall right between the end of
+        # the previous batch and the start of this batch so inter-batch gaps
+        # emit NaN rows just like intra-batch gaps.
+        time_var = 'ocean_time' if prop.model_source == 'roms' else 'time'
+        try:
+            step_minutes = get_time_step(prop, logger)
+            step_td = pd.Timedelta(minutes=step_minutes)
+            t_vals_now = model[time_var].values
+            if t_vals_now.size > 0:
+                cur_first_ts = pd.Timestamp(t_vals_now[0])
+                if (
+                    prev_chunk_last_time is not None
+                    and cur_first_ts > prev_chunk_last_time + step_td
+                ):
+                    seam_gap_times = pd.date_range(
+                        start=prev_chunk_last_time + step_td,
+                        end=cur_first_ts - pd.Timedelta(seconds=1),
+                        freq=f'{step_minutes}min',
                     )
-                    if ofs_ctlfile is None:
+                    if len(seam_gap_times) > 0:
+                        logger.info(
+                            'Inserting %d NaN timestep(s) across batch boundary (%s -> %s).',
+                            len(seam_gap_times),
+                            str(prev_chunk_last_time),
+                            str(cur_first_ts),
+                        )
+                        time_vars = [
+                            v for v in model.data_vars
+                            if time_var in model[v].dims and v != 'filename'
+                        ]
+                        static_vars = [
+                            v for v in model.data_vars
+                            if time_var not in model[v].dims
+                        ]
+                        if time_vars:
+                            padded_times = np.concatenate([
+                                seam_gap_times.to_numpy(dtype=model[time_var].dtype),
+                                t_vals_now,
+                            ])
+                            padded = model[time_vars].reindex(
+                                {time_var: padded_times}
+                            )
+                            for sname in static_vars:
+                                padded[sname] = model[sname]
+                            for cname, cvar in model.coords.items():
+                                if (
+                                    cname not in padded.coords
+                                    and time_var not in cvar.dims
+                                ):
+                                    padded = padded.assign_coords({cname: cvar})
+                            model = padded
+                prev_chunk_last_time = pd.Timestamp(model[time_var].values[-1])
+        except Exception as exc:
+            logger.warning(
+                'Could not check inter-batch seam gap (%s); continuing.', exc
+            )
+
+        # Calculate cumulative timesteps for the short-circuit check
+        try:
+            chunk_ts = int(model.sizes[time_var])
+        except Exception:
+            chunk_ts = 0
+
+        prop.cumulative_ts = getattr(prop, 'cumulative_ts', 0) + chunk_ts
+
+        logger.info(
+            'Dispatching variable processing for: %s',
+            list(prop.var_list),
+        )
+
+        def _extract_variable(variable, prop_local):
+            """Process a single variable — extractable for parallel dispatch."""
+            with prd_stamp_lock:
+                if variable in failed_variables:
+                    logger.warning(
+                        '[%s] skipping chunk %d because an earlier batch failed',
+                        variable,
+                        chunk_idx + 1,
+                    )
+                    return
+            logger.info('[%s] thread started, reading obs ctl file', variable)
+            ofs_ctlfile = None
+            name_conventions = None
+            try:
+                name_conventions = name_convent(variable)
+                if not prop_local.user_input_location:
+                    control_file = (
+                        f'{prop_local.control_files_path}/{prop_local.ofs}_'
+                        f'{name_conventions[0]}_station.ctl'
+                    )
+                    if os.path.isfile(control_file) is False:
+                        logger.info(
+                            '%s is not found. If not providing a custom XY '
+                            'input file, then an observation control file '
+                            'must be present! Exiting...',
+                            control_file,
+                        )
+
+                    if os.path.isfile(control_file) and os.path.getsize(control_file) > 0: # Gets size of obs ctl file!
+                        ofs_ctlfile = ofs_ctlfile_extract(
+                            prop_local, name_conventions[0], model, logger
+                        )
+                        if ofs_ctlfile is None:
+                            return
+                    else:
+                        logger.info('%s obs ctl file is blank!', variable)
+                        logger.info(
+                            'For GLOFS, salt and cu ctl files may be blank. '
+                            'If running with a single station provider/owner, '
+                            'ctl files may also be blank.'
+                        )
                         return
                 else:
-                    logger.info('%s obs ctl file is blank!', variable)
-                    logger.info(
-                        'For GLOFS, salt and cu ctl files may be blank. '
-                        'If running with a single station provider/owner, '
-                        'ctl files may also be blank.'
-                    )
-                    return
-            else:
-                ofs_ctlfile = ofs_ctlfile_extract(prop_local, name_conventions[0], model, logger)
+                    ofs_ctlfile = ofs_ctlfile_extract(prop_local, name_conventions[0], model, logger)
 
-            # Resume short-circuit: if every per-station .prd file for this
-            # (var, whichcast, ofsfiletype) already exists on disk and the
-            # row count matches the resampled model time axis, skip the
-            # precompute + per-station write loop entirely. Critical for
-            # crash-resume on contested hosts where a partial run leaves
-            # WL/temp/etc. fully extracted but salt or cu missing — without
-            # this, get_node_ofs's inner var loop re-extracts every variable
-            # in prop.var_list on every restart. Row-count validation
-            # additionally guards against a SIGKILL during the per-station
-            # write loop leaving a single .prd truncated, which a naive
-            # existence check would silently reuse.
-            # We only short-circuit when not in user_input_location mode
-            # (custom xy needs the ctl flag flow) and not in horizon-skill
-            # mode (horizon output is per-cycle, separate accounting).
-            if not prop_local.user_input_location and not getattr(
-                prop_local, 'horizonskill', False
-            ):
-                n_stations = len(ofs_ctlfile[1])
-                # Best-effort: derive the expected per-station row count
-                # from the resampled model time axis. Fall back to None
-                # (existence-only check) if anything unexpected pops up so
-                # the resume path never fails hard on a missing time dim.
-                try:
-                    time_var = 'ocean_time' if prop_local.model_source == 'roms' else 'time'
-                    expected_ts = int(model.sizes[time_var])
-                except Exception as ex:  # pylint: disable=broad-except
-                    logger.warning(
-                        'Resume check: could not determine expected '
-                        'timestep count (%s); falling back to '
-                        'existence-only check.',
-                        ex,
-                    )
-                    expected_ts = None
-
-                if n_stations > 0 and _all_prd_files_complete(
-                        prop_local, ofs_ctlfile, name_conventions[0],
-                        expected_ts, logger,
-                        time_bounds=dataset_time_bounds(model)):
-                    logger.info(
-                        '[%s] all %d .prd file(s) on disk look complete '
-                        '— skipping precompute and per-station writes',
-                        variable,
-                        n_stations,
-                    )
-                    return
-
-            # Batch-extract all station data. Applies to BOTH stations and
-            # fields files: the win is that each backing chunk is read and
-            # decompressed once for all N stations instead of once per
-            # station. That matters most for SCHISM fields, where one HDF5
-            # chunk is the entire spatial domain for a timestep (~600 MB),
-            # so the per-station path re-inflates the whole domain N times.
-            precomputed = None
-            if prop_local.ofsfiletype in ('stations', 'fields'):
-                try:
-                    precomputed = _precompute_stations_data(
-                        prop_local, model, ofs_ctlfile, name_conventions[-1], logger
-                    )
-                    if precomputed is None:
-                        logger.info(
-                            'No batch extraction layout for %s %s %s files; '
-                            'using per-station extraction.',
-                            prop_local.ofs,
-                            prop_local.model_source,
-                            prop_local.ofsfiletype,
-                        )
-                except Exception as ex:
-                    logger.warning(
-                        'Batch precomputation failed, falling back to '
-                        'per-station extraction: %s',
-                        ex,
-                        exc_info=True,
-                    )
-                    precomputed = None
-
-            def _process_single_station(
-                i, ofs_ctlfile, prop_local, model, name_conventions, precomputed, variable, logger
-            ):
-                """Process a single station: format data and write .prd file.
-
-                Returns (datum_offset, model_station) for water_level,
-                or (None, None) for other variables.
-                """
-                datum_offset = None
-                model_station = None
-
-                if variable in ('salinity', 'water_temperature'):
-                    formatted_series = format_temp_salt(
-                        prop_local,
-                        model,
-                        ofs_ctlfile,
-                        name_conventions[-1],
-                        i,
-                        precomputed=precomputed,
-                    )
-                elif variable == 'currents':
-                    formatted_series = format_currents(
-                        prop_local, model, ofs_ctlfile, i, precomputed=precomputed
-                    )
-                else:
-                    formatted_series, datum_offset = format_waterlevel(
-                        prop_local,
-                        model,
-                        ofs_ctlfile,
-                        name_conventions[-1],
-                        i,
-                        logger,
-                        precomputed=precomputed,
-                    )
-                    model_station = ofs_ctlfile[4][i]
-
-                if (prop_local.whichcast == 'forecast_a' and
-                    not prop_local.horizonskill):
-                    prd_path_fa = (
-                        f'{prop_local.data_model_1d_node_path}'
-                        f'/{ofs_ctlfile[4][i]}_'
-                        f'{prop_local.ofs}_{name_conventions[0]}_'
-                        f'{ofs_ctlfile[1][i]}_'
-                        f'{prop_local.whichcast}_{prop_local.forecast_hr}_'
-                        f'{prop_local.ofsfiletype}_model.prd')
-                    # Same header as the other .prd branch so the file
-                    # format is not cast-dependent; omitted for empty
-                    # series to keep blank files 0 bytes.
-                    if _write_prd(prd_path_fa, formatted_series,
-                                  name_conventions[0], prop_local, logger,
-                                  datum_offset):
-                        cache_manifest.record_artifact(
-                            prd_path_fa,
-                            cache_manifest.run_signature(
-                                prop_local, variable=variable,
-                                extra={'whichcast': prop_local.whichcast,
-                                       'forecast_hr': prop_local.forecast_hr}),
-                            prop.data_model_1d_node_path,
-                            logger)
-                elif (prop_local.horizonskill and os.path.isfile(
-                        f'{prop_local.data_model_1d_node_path}/'
-                        f'{ofs_ctlfile[-1][i]}_{prop_local.ofs}_{name_conventions[0]}_'
-                        f'{ofs_ctlfile[1][i]}_forecast_b_{prop_local.ofsfiletype}_'
-                        f'model.prd'
-                    )
-                    is True
-                ):
-                    datecycle = (
-                        prop_local.start_date_full.split('T')[0].replace('-', '')
-                        + '-'
-                        + prop_local.forecast_hr
-                        + '-'
-                        + 'forecast'
-                    )
-                    try:
-                        df = do_horizon_skill_utils.pandas_processing(
-                            name_conventions[0], datecycle, formatted_series
-                        )
-                    except Exception as e_x:
-                        logger.error(
-                            'Could not merge datecycle %s! Skipping.' ' Error: %s', datecycle, e_x
-                        )
-                        return (datum_offset, model_station)
-                    filename = (
-                        f'{prop_local.ofs}_{ofs_ctlfile[4][i]}_'
-                        f'{name_conventions[0]}_fcst_horizons.csv'
-                    )
-                    # Stash this cycle in an in-memory accumulator keyed by the
-                    # station CSV filename. All cycles are merged and written
-                    # once at the end of the cycle loop by
-                    # do_horizon_skill.make_horizon_series (via
-                    # flush_horizon_series), which keeps the horizon workflow
-                    # scaling linearly with the number of cycles instead of
-                    # re-reading and re-merging the growing CSV on every cycle
-                    # (previously O(cycles**2) on disk I/O).
-                    try:
-                        do_horizon_skill_utils.accumulate_cycle(prop_local, filename, df, datecycle)
-                    except Exception as e_x:
-                        logger.error(
-                            'Could not accumulate forecast horizon '
-                            'series for %s at station %s! Error: %s',
-                            name_conventions[0],
-                            ofs_ctlfile[4][i],
-                            e_x,
-                        )
-                        return (datum_offset, model_station)
-                else:
-                    prd_path_std = (
-                        f'{prop_local.data_model_1d_node_path}/'
-                        f'{ofs_ctlfile[4][i]}_'
-                        f'{prop_local.ofs}_'
-                        f'{name_conventions[0]}_{ofs_ctlfile[1][i]}'
-                        f'_{prop_local.whichcast}_'
-                        f'{prop_local.ofsfiletype}_model.prd')
-                    # Header only when there is data: an empty .prd must
-                    # stay 0 bytes so the getsize() blank-file checks
-                    # downstream keep working.
-                    if _write_prd(prd_path_std, formatted_series,
-                                  name_conventions[0], prop_local, logger,
-                                  datum_offset):
-                        cache_manifest.record_artifact(
-                            prd_path_std,
-                            cache_manifest.run_signature(
-                                prop_local, variable=variable,
-                                extra={'whichcast': prop_local.whichcast}),
-                            prop.data_model_1d_node_path,
-                            logger)
-
-                return (datum_offset, model_station)
-
-            # Dispatch station processing — parallel or sequential
-            parallel_cfg = get_parallel_config(
-                logger,
-                config_file=getattr(prop_local, 'config_file', None),
-            )
-            n_stations = len(ofs_ctlfile[1])
-            datum_offsets = []
-            model_stations = []
-
-            if parallel_cfg.get('parallel_stations') and n_stations > 1 and precomputed is not None:
-                logger.info('Processing %d stations in parallel for %s', n_stations, variable)
-                with ThreadPoolExecutor(max_workers=min(n_stations, 8)) as executor:
-                    futures = []
-                    for i in range(n_stations):
-                        prop_copy = copy.copy(prop_local)
-                        futures.append(
-                            executor.submit(
-                                _process_single_station,
-                                i,
-                                ofs_ctlfile,
-                                prop_copy,
-                                model,
-                                name_conventions,
-                                precomputed,
-                                variable,
-                                logger,
-                            )
-                        )
-                    for f in futures:
-                        try:
-                            datum_offset, model_station = f.result()
-                            if datum_offset is not None:
-                                datum_offsets.append(datum_offset)
-                            if model_station is not None:
-                                model_stations.append(model_station)
-                        except Exception as ex:
-                            logger.error('Station processing failed for %s: %s', variable, ex)
-            else:
-                logger.info(
-                    'Processing %d stations sequentially for %s '
-                    '(parallel_stations=%s, batch precompute=%s)',
-                    n_stations,
-                    variable,
-                    bool(parallel_cfg.get('parallel_stations')),
-                    'on' if precomputed is not None else 'off',
+                # Resume short-circuit: if every per-station .prd file for this
+                # (var, whichcast, ofsfiletype) already exists on disk and the
+                # row count matches the resampled model time axis, skip the
+                # precompute + per-station write loop entirely. Critical for
+                # crash-resume on contested hosts where a partial run leaves
+                # WL/temp/etc. fully extracted but salt or cu missing — without
+                # this, get_node_ofs's inner var loop re-extracts every variable
+                # in prop.var_list on every restart. Row-count validation
+                # additionally guards against a SIGKILL during the per-station
+                # write loop leaving a single .prd truncated, which a naive
+                # existence check would silently reuse.
+                # We only short-circuit when not in user_input_location mode
+                # (custom xy needs the ctl flag flow) and not in horizon-skill
+                # mode (horizon output is per-cycle, separate accounting).
+                is_horizon_cycle = bool(
+                    getattr(prop_local, 'horizonskill', False)
+                    and prop_local.whichcast == 'forecast_a'
                 )
-                for i in range(n_stations):
-                    datum_offset, model_station = _process_single_station(
-                        i,
-                        ofs_ctlfile,
-                        prop_local,
-                        model,
-                        name_conventions,
-                        precomputed,
-                        variable,
-                        logger,
-                    )
-                    if datum_offset is not None:
-                        datum_offsets.append(datum_offset)
-                    if model_station is not None:
-                        model_stations.append(model_station)
+                with prd_stamp_lock:
+                    var_already_started = variable in started_variables
+                if (
+                    not var_already_started
+                    and not prop_local.user_input_location
+                    and not is_horizon_cycle
+                ):
+                    n_stations = len(ofs_ctlfile[1])
+                    # Best-effort: derive the expected per-station row count
+                    # from the resampled model time axis. Fall back to None
+                    # (existence-only check) if anything unexpected pops up so
+                    # the resume path never fails hard on a missing time dim.
+                    expected_ts = getattr(prop_local, 'cumulative_ts', None)
 
-            # Generate datum report
-            if not prop_local.user_input_location:
-                datum_filename = f'{prop_local.ofs}_wl_datum_report.csv'
-                filepath = os.path.join(prop_local.control_files_path, datum_filename)
-                # Check datum report age. Overwrite only if it's > 1 hour old
-                try:
-                    st = os.stat(filepath)
-                    timediffhour = (
-                        (datetime.now() - (datetime.fromtimestamp(st.st_mtime))).total_seconds()
-                        / 60
-                        / 60
-                    )
-                except FileNotFoundError:
-                    timediffhour = 99
-                if variable == 'water_level' and timediffhour > 1:
-                    # Two code paths land here:
-                    #   * First write on a fresh run — happy path. The
-                    #     FileNotFoundError above sets timediffhour=99
-                    #     as a sentinel; we log at INFO.
-                    #   * Stale report (>1h but not the sentinel) — a
-                    #     prior vdatum.convert run likely failed silently
-                    #     and left the report behind. Warrants attention,
-                    #     so log at WARNING.
-                    if timediffhour >= 99:
-                        logger.info('No datum report found, writing new one.')
-                    else:
-                        logger.warning(
-                            'Stale datum report (%.1fh old, >1h), '
-                            'rewriting — a prior vdatum run may have '
-                            'failed silently.',
-                            timediffhour,
+                    if n_stations > 0 and _all_prd_files_complete(
+                            prop_local, ofs_ctlfile, name_conventions[0],
+                            expected_ts, logger,
+                            time_bounds=dataset_time_bounds(model)):
+                        logger.info(
+                            '[%s] all %d .prd file(s) on disk look complete '
+                            '— skipping precompute and per-station writes',
+                            variable,
+                            n_stations,
                         )
-                    datum_offsets = [model_stations, datum_offsets]
-                    report_datums(prop_local, datum_offsets, logger)
+                        return
 
-        except FileNotFoundError:
-            logger.warning(
-                'No control file for %s was written because '
-                'no model stations matched observation stations.',
-                variable,
-            )
-        except Exception as ex:
-            import traceback
+                with prd_stamp_lock:
+                    started_variables.add(variable)
 
-            logger.error('Error happened when process %s - %s', variable, str(ex))
-            logger.error('Full traceback:\n%s', traceback.format_exc())
-        finally:
-            logger.info('[%s] thread finished', variable)
+                # Batch-extract all station data. Applies to BOTH stations and
+                # fields files: the win is that each backing chunk is read and
+                # decompressed once for all N stations instead of once per
+                # station. That matters most for SCHISM fields, where one HDF5
+                # chunk is the entire spatial domain for a timestep (~600 MB),
+                # so the per-station path re-inflates the whole domain N times.
+                precomputed = None
+                if prop_local.ofsfiletype in ('stations', 'fields'):
+                    try:
+                        precomputed = _precompute_stations_data(
+                            prop_local, model, ofs_ctlfile, name_conventions[-1], logger
+                        )
+                        if precomputed is None:
+                            logger.info(
+                                'No batch extraction layout for %s %s %s files; '
+                                'using per-station extraction.',
+                                prop_local.ofs,
+                                prop_local.model_source,
+                                prop_local.ofsfiletype,
+                            )
+                    except Exception as ex:
+                        logger.warning(
+                            'Batch precomputation failed, falling back to '
+                            'per-station extraction: %s',
+                            ex,
+                            exc_info=True,
+                        )
+                        precomputed = None
 
-    # Dispatch variable processing — parallel or sequential
-    parallel_cfg = get_parallel_config(
-        logger,
-        config_file=getattr(prop, 'config_file', None),
-    )
-    # Concurrency cap for dask.compute inside _batch_extract, carried on
-    # prop so the per-variable deepcopies inherit it (see _extract_guard).
-    prop.extract_slots = parallel_cfg['parallel_extract_slots']
-    if parallel_cfg['parallel_variables'] and len(prop.var_list) > 1:
-        logger.info(
-            "Variable threads will extract with engine '%s' "
-            '(%s concurrent dask.compute slot(s) when h5netcdf)',
-            getattr(prop, 'netcdf_engine', None) or 'unknown -> serialized',
-            prop.extract_slots,
+                def _process_single_station(
+                    i, ofs_ctlfile, prop_local, model, name_conventions, precomputed, variable, logger
+                ):
+                    """Process a single station: format data and write .prd file."""
+                    datum_offset = None
+                    model_station = None
+
+                    if variable in ('salinity', 'water_temperature'):
+                        formatted_series = format_temp_salt(
+                            prop_local,
+                            model,
+                            ofs_ctlfile,
+                            name_conventions[-1],
+                            i,
+                            precomputed=precomputed,
+                        )
+                    elif variable == 'currents':
+                        formatted_series = format_currents(
+                            prop_local, model, ofs_ctlfile, i, precomputed=precomputed
+                        )
+                    else:
+                        formatted_series, datum_offset = format_waterlevel(
+                            prop_local,
+                            model,
+                            ofs_ctlfile,
+                            name_conventions[-1],
+                            i,
+                            logger,
+                            precomputed=precomputed,
+                        )
+                        model_station = ofs_ctlfile[4][i]
+
+                    # Construct the extra dictionary for the cache-manifest signature
+                    prd_extra = {'whichcast': prop_local.whichcast}
+                    if prop_local.whichcast == 'forecast_a':
+                        prd_extra['forecast_hr'] = prop_local.forecast_hr
+
+                    station_is_horizon_cycle = bool(
+                        getattr(prop_local, 'horizonskill', False)
+                        and prop_local.whichcast == 'forecast_a'
+                    )
+                    if (
+                        prop_local.whichcast == 'forecast_a'
+                        and not station_is_horizon_cycle
+                    ):
+                        prd_path = (
+                            f'{prop_local.data_model_1d_node_path}'
+                            f'/{ofs_ctlfile[4][i]}_'
+                            f'{prop_local.ofs}_{name_conventions[0]}_'
+                            f'{ofs_ctlfile[1][i]}_'
+                            f'{prop_local.whichcast}_{prop_local.forecast_hr}_'
+                            f'{prop_local.ofsfiletype}_model.prd')
+                    elif station_is_horizon_cycle:
+                        if formatted_series:
+                            cycle_ymd = (
+                                prop_local.start_date_full.split('T')[0].replace('-', '')
+                            )
+                            cycle_hr = (
+                                str(prop_local.forecast_hr)
+                                .strip()
+                                .lower()
+                                .replace('z', '')
+                                .zfill(2)
+                            )
+                            datecycle = f'{cycle_ymd}-{cycle_hr}hr-forecast'
+                            horizon_filename = (
+                                f'{prop_local.ofs}_{ofs_ctlfile[4][i]}_'
+                                f'{name_conventions[0]}_fcst_horizons.csv'
+                            )
+                            df_cycle = do_horizon_skill_utils.pandas_processing(
+                                name_conventions[0], datecycle, list(formatted_series)
+                            )
+                            if getattr(prop_local, '_horizon_accumulator', None) is not None:
+                                do_horizon_skill_utils.accumulate_cycle(
+                                    prop_local, horizon_filename, df_cycle, datecycle
+                                )
+                            else:
+                                os.makedirs(
+                                    prop_local.data_horizon_1d_node_path, exist_ok=True
+                                )
+                                horizon_filepath = os.path.join(
+                                    prop_local.data_horizon_1d_node_path,
+                                    horizon_filename,
+                                )
+                                if os.path.isfile(horizon_filepath):
+                                    merge_prop = prop_local
+                                    if not hasattr(prop_local, 'datecycles'):
+                                        merge_prop = copy.copy(prop_local)
+                                        existing_cols = list(
+                                            pd.read_csv(horizon_filepath, nrows=0).columns
+                                        )
+                                        merge_prop.datecycles = [
+                                            c for c in existing_cols if 'forecast' in c
+                                        ] + [datecycle]
+                                    df_merged = do_horizon_skill_utils.pandas_merge(
+                                        horizon_filepath,
+                                        df_cycle,
+                                        datecycle,
+                                        merge_prop,
+                                    )
+                                else:
+                                    df_merged = (
+                                        do_horizon_skill_utils._coerce_cycle_dtypes(
+                                            df_cycle, datecycle
+                                        )
+                                    )
+                                df_merged.to_csv(horizon_filepath, index=False)
+                        return (datum_offset, model_station)
+                    else:
+                        prd_path = (
+                            f'{prop_local.data_model_1d_node_path}/'
+                            f'{ofs_ctlfile[4][i]}_'
+                            f'{prop_local.ofs}_'
+                            f'{name_conventions[0]}_{ofs_ctlfile[1][i]}'
+                            f'_{prop_local.whichcast}_'
+                            f'{prop_local.ofsfiletype}_model.prd')
+
+                    if _write_prd(prd_path, formatted_series,
+                                  name_conventions[0], prop_local, logger,
+                                  datum_offset):
+                        prd_sig = cache_manifest.run_signature(
+                            prop_local, variable=variable, extra=prd_extra
+                        )
+                        with prd_stamp_lock:
+                            var_prd_paths.setdefault(variable, set()).add(prd_path)
+                            if (
+                                variable not in failed_variables
+                                and prd_path not in failed_prd_paths
+                            ):
+                                pending_prd_stamps[prd_path] = prd_sig
+                    else:
+                        with prd_stamp_lock:
+                            var_prd_paths.setdefault(variable, set()).add(prd_path)
+                            failed_prd_paths.add(prd_path)
+                            pending_prd_stamps.pop(prd_path, None)
+
+                    return (datum_offset, model_station)
+
+                # Dispatch station processing — parallel or sequential
+                parallel_cfg = get_parallel_config(
+                    logger,
+                    config_file=getattr(prop_local, 'config_file', None),
+                )
+                n_stations = len(ofs_ctlfile[1])
+                datum_offsets = []
+                model_stations = []
+
+                if parallel_cfg.get('parallel_stations') and n_stations > 1 and precomputed is not None:
+                    logger.info('Processing %d stations in parallel for %s', n_stations, variable)
+                    with ThreadPoolExecutor(max_workers=min(n_stations, 8)) as executor:
+                        futures = []
+                        for i in range(n_stations):
+                            prop_copy = copy.copy(prop_local)
+                            futures.append(
+                                executor.submit(
+                                    _process_single_station,
+                                    i,
+                                    ofs_ctlfile,
+                                    prop_copy,
+                                    model,
+                                    name_conventions,
+                                    precomputed,
+                                    variable,
+                                    logger,
+                                )
+                            )
+                        station_failed = False
+                        for f in futures:
+                            try:
+                                datum_offset, model_station = f.result()
+                                if datum_offset is not None:
+                                    datum_offsets.append(datum_offset)
+                                if model_station is not None:
+                                    model_stations.append(model_station)
+                            except Exception as ex:
+                                station_failed = True
+                                logger.error('Station processing failed for %s: %s', variable, ex)
+                        if station_failed:
+                            _mark_variable_failed(
+                                variable,
+                                ofs_ctlfile,
+                                name_conventions[0],
+                                prop_local,
+                            )
+                            return
+                else:
+                    logger.info(
+                        'Processing %d stations sequentially for %s '
+                        '(parallel_stations=%s, batch precompute=%s)',
+                        n_stations,
+                        variable,
+                        bool(parallel_cfg.get('parallel_stations')),
+                        'on' if precomputed is not None else 'off',
+                    )
+                    for i in range(n_stations):
+                        datum_offset, model_station = _process_single_station(
+                            i,
+                            ofs_ctlfile,
+                            prop_local,
+                            model,
+                            name_conventions,
+                            precomputed,
+                            variable,
+                            logger,
+                        )
+                        if datum_offset is not None:
+                            datum_offsets.append(datum_offset)
+                        if model_station is not None:
+                            model_stations.append(model_station)
+
+                # Generate datum report
+                if not prop_local.user_input_location and prop_local.is_first_chunk:
+                    datum_filename = f'{prop_local.ofs}_wl_datum_report.csv'
+                    filepath = os.path.join(prop_local.control_files_path, datum_filename)
+                    # Check datum report age. Overwrite only if it's > 1 hour old
+                    try:
+                        st = os.stat(filepath)
+                        timediffhour = (
+                            (datetime.now() - (datetime.fromtimestamp(st.st_mtime))).total_seconds()
+                            / 60
+                            / 60
+                        )
+                    except FileNotFoundError:
+                        timediffhour = 99
+                    if variable == 'water_level' and timediffhour > 1:
+                        # Two code paths land here:
+                        #   * First write on a fresh run — happy path. The
+                        #     FileNotFoundError above sets timediffhour=99
+                        #     as a sentinel; we log at INFO.
+                        #   * Stale report (>1h but not the sentinel) — a
+                        #     prior vdatum.convert run likely failed silently
+                        #     and left the report behind. Warrants attention,
+                        #     so log at WARNING.
+                        if timediffhour >= 99:
+                            logger.info('No datum report found, writing new one.')
+                        else:
+                            logger.warning(
+                                'Stale datum report (%.1fh old, >1h), '
+                                'rewriting — a prior vdatum run may have '
+                                'failed silently.',
+                                timediffhour,
+                            )
+                        datum_offsets = [model_stations, datum_offsets]
+                        report_datums(prop_local, datum_offsets, logger)
+
+            except FileNotFoundError as ex:
+                if ofs_ctlfile is None:
+                    logger.warning(
+                        'No control file for %s was written because '
+                        'no model stations matched observation stations.',
+                        variable,
+                    )
+                else:
+                    _mark_variable_failed(
+                        variable,
+                        ofs_ctlfile,
+                        name_conventions[0] if name_conventions else None,
+                        prop_local,
+                    )
+                    logger.error('Error happened when process %s - %s', variable, str(ex))
+                    logger.error('Full traceback:\n%s', traceback.format_exc())
+            except Exception as ex:
+                _mark_variable_failed(
+                    variable,
+                    ofs_ctlfile,
+                    name_conventions[0] if name_conventions else None,
+                    prop_local,
+                )
+                logger.error('Error happened when process %s - %s', variable, str(ex))
+                logger.error('Full traceback:\n%s', traceback.format_exc())
+            finally:
+                logger.info('[%s] thread finished', variable)
+
+        # Build any missing model .ctl files ONCE on the main thread across
+        # ALL variables in prop.var_list before the parallel variable fan-out
+        # (which deepcopies prop with var_list=[variable]).
+        if getattr(prop, 'is_first_chunk', True) and prop.ctl_flag == 0:
+            needs_model_ctl = bool(getattr(prop, 'user_input_location', False))
+            if not needs_model_ctl:
+                for _v in prop.var_list:
+                    _nv = name_convent(_v)[0]
+                    _obs_ctl = (
+                        f'{prop.control_files_path}/{prop.ofs}_{_nv}_station.ctl'
+                    )
+                    if not (os.path.isfile(_obs_ctl) and os.path.getsize(_obs_ctl) > 0):
+                        continue
+                    if prop.ofsfiletype == 'fields':
+                        _mod_ctl = (
+                            f'{prop.control_files_path}/{prop.ofs}_{_nv}_model.ctl'
+                        )
+                    else:
+                        _mod_ctl = (
+                            f'{prop.control_files_path}/{prop.ofs}_{_nv}_model_station.ctl'
+                        )
+                    if not os.path.isfile(_mod_ctl):
+                        needs_model_ctl = True
+                        break
+            if needs_model_ctl:
+                write_ofs_ctlfile(prop, model, logger)
+                prop.ctl_flag += 1
+
+        # Dispatch variable processing — parallel or sequential
+        parallel_cfg = get_parallel_config(
+            logger,
+            config_file=getattr(prop, 'config_file', None),
         )
-        _preload_static_coords(model, prop.model_source, logger)
-        logger.info('Processing %d variables in parallel', len(prop.var_list))
-        with ThreadPoolExecutor(max_workers=min(len(prop.var_list), 4)) as executor:
-            futures = []
+        # Concurrency cap for dask.compute inside _batch_extract, carried on
+        # prop so the per-variable deepcopies inherit it (see _extract_guard).
+        prop.extract_slots = parallel_cfg['parallel_extract_slots']
+        if parallel_cfg['parallel_variables'] and len(prop.var_list) > 1:
+            logger.info(
+                "Variable threads will extract with engine '%s' "
+                '(%s concurrent dask.compute slot(s) when h5netcdf)',
+                getattr(prop, 'netcdf_engine', None) or 'unknown -> serialized',
+                prop.extract_slots,
+            )
+            _preload_static_coords(model, prop.model_source, logger)
+            logger.info('Processing %d variables in parallel', len(prop.var_list))
+            with ThreadPoolExecutor(max_workers=min(len(prop.var_list), 4)) as executor:
+                futures = []
+                for variable in prop.var_list:
+                    prop_local = copy.deepcopy(prop)
+                    prop_local.var_list = [variable]
+                    # deepcopy would give each variable its own accumulator dict,
+                    # which flush_horizon_series (called on the outer prop by
+                    # make_horizon_series) would never see. Re-share the outer
+                    # prop's accumulator so all variables/cycles append into the
+                    # same store.
+                    if getattr(prop, '_horizon_accumulator', None) is not None:
+                        prop_local._horizon_accumulator = prop._horizon_accumulator
+                    futures.append(executor.submit(_extract_variable, variable, prop_local))
+                for f in futures:
+                    f.result()  # Raise any exceptions
+        else:
             for variable in prop.var_list:
-                prop_local = copy.deepcopy(prop)
-                prop_local.var_list = [variable]
-                # deepcopy would give each variable its own accumulator dict,
-                # which flush_horizon_series (called on the outer prop by
-                # make_horizon_series) would never see. Re-share the outer
-                # prop's accumulator so all variables/cycles append into the
-                # same store.
-                if hasattr(prop, '_horizon_accumulator'):
-                    prop_local._horizon_accumulator = prop._horizon_accumulator
-                futures.append(executor.submit(_extract_variable, variable, prop_local))
-            for f in futures:
-                f.result()  # Raise any exceptions
-    else:
-        for variable in prop.var_list:
-            _extract_variable(variable, prop)
+                _extract_variable(variable, prop)
+
+        if model_dataset is None:
+            try:
+                model.close()
+            except Exception:
+                pass
+            del model
+            gc.collect()
+
+    # Drop any prior manifest entries for .prd files belonging to failed
+    # variables/stations, and record manifest entries once after all chunks
+    # complete for variables that succeeded across every loaded batch.
+    for bad_prd_path in failed_prd_paths:
+        cache_manifest.forget_artifact(
+            bad_prd_path,
+            prop.data_model_1d_node_path,
+            logger,
+        )
+    for prd_path, prd_sig in pending_prd_stamps.items():
+        if prd_path in failed_prd_paths:
+            continue
+        cache_manifest.record_artifact(
+            prd_path,
+            prd_sig,
+            prop.data_model_1d_node_path,
+            logger,
+        )
 
     logger.info('Finished with model data processing!')
-    return model
+    return model if model_dataset is not None else None

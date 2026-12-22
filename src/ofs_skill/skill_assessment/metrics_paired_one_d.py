@@ -6,7 +6,10 @@ skill assessment metrics. The output is a list with the result for each metric.
 """
 
 import math
+import os
+import threading
 import warnings
+from datetime import datetime
 from logging import Logger
 from typing import Any
 
@@ -17,10 +20,376 @@ from scipy.stats import ConstantInputWarning
 from ofs_skill.obs_retrieval.get_station_tidal_data import get_station_tidal_data
 from ofs_skill.obs_retrieval.utils import resolve_asset_path
 from ofs_skill.skill_assessment import nos_metrics
+from ofs_skill.utils.timeseries_coverage import parse_run_window
 
 warnings.simplefilter('ignore', ConstantInputWarning)
 
 _MIN_DATA_POINTS = 5
+
+
+# Maximum edge gap (minutes) tolerated when checking whether a cached 6-minute
+# tide-prediction CSV spans a requested [start_dt, end_dt] window.
+_TIDE_CACHE_EDGE_TOLERANCE = pd.Timedelta(minutes=12)
+
+# Maximum internal timestamp spacing allowed when certifying a freshly fetched
+# tidal prediction series as complete (guards against a dropped 30-day chunk).
+_TIDE_CACHE_MAX_INTERNAL_GAP = pd.Timedelta(hours=2)
+
+_TIDE_META_COLS = (
+    'tidal_station_id',
+    'tidal_station_name',
+    'tidal_station_distance',
+    'used_datum',
+    'requested_datum',
+    'window_start',
+    'window_end',
+    'cache_status',
+)
+
+_TIDE_CSV_STRING_DTYPES = {
+    'tidal_station_id': 'string',
+    'tidal_station_name': 'string',
+    'used_datum': 'string',
+    'requested_datum': 'string',
+    'window_start': 'string',
+    'window_end': 'string',
+    'cache_status': 'string',
+}
+
+
+def _clean_meta_val(val: Any) -> Any:
+    """Convert pandas NaN/NA scalars back to None when restoring metadata."""
+    if val is None or pd.isna(val):
+        return None
+    return val
+
+
+def _naive_ts(val: Any) -> pd.Timestamp:
+    """Convert a datetime/string/Timestamp to a timezone-naive UTC Timestamp."""
+    ts = pd.to_datetime(val)
+    if pd.isna(ts):
+        return ts
+    if getattr(ts, 'tzinfo', None) is not None:
+        return ts.tz_convert('UTC').tz_localize(None)
+    return ts
+
+
+def _naive_series(series: pd.Series) -> pd.Series:
+    """Ensure a DateTime Series is timezone-naive UTC for safe bounds masking."""
+    dt_ser = pd.to_datetime(series)
+    if getattr(dt_ser.dt, 'tz', None) is not None:
+        return dt_ser.dt.tz_convert('UTC').dt.tz_localize(None)
+    return dt_ser
+
+
+def _restore_tidal_info(first_row: pd.Series, columns: Any) -> dict[str, Any]:
+    """Extract tidal metadata dict from the first row of a cached tide CSV."""
+    info: dict[str, Any] = {
+        'tidal_station_id': None,
+        'tidal_station_name': None,
+        'tidal_station_distance': None,
+        'used_datum': None,
+    }
+    for key in (
+        'tidal_station_id',
+        'tidal_station_name',
+        'tidal_station_distance',
+        'used_datum',
+    ):
+        if key in columns:
+            val = _clean_meta_val(first_row[key])
+            if key in ('tidal_station_id', 'tidal_station_name', 'used_datum') and val is not None:
+                val = str(val)
+            elif key == 'tidal_station_distance' and val is not None:
+                val = float(val)
+            info[key] = val
+    return info
+
+
+def load_or_fetch_tidal_predictions(
+    start_dt: datetime,
+    end_dt: datetime,
+    prop: Any,
+    station_id: str,
+    logger: Logger,
+    fetcher: Any = None,
+) -> tuple[pd.DataFrame | None, dict[str, Any]]:
+    """Load cached tidal predictions if they match datum and cover [start_dt, end_dt];
+    otherwise fetch from CO-OPS and refresh the cache CSV (including caching
+    empty 'no predictions' responses so later casts and plotting do not re-query).
+    """
+    pair_dir = getattr(prop, 'data_skill_1d_pair_path', None)
+    tide_csv_path = (
+        os.path.join(pair_dir, f'{station_id}_{prop.ofs}_tide.csv')
+        if pair_dir
+        else None
+    )
+
+    tidal_info: dict[str, Any] = {
+        'tidal_station_id': None,
+        'tidal_station_name': None,
+        'tidal_station_distance': None,
+        'used_datum': None,
+    }
+
+    req_datum = str(getattr(prop, 'datum', '') or '').strip().upper()
+    req_start = _naive_ts(start_dt)
+    req_end = _naive_ts(end_dt)
+
+    if tide_csv_path and os.path.isfile(tide_csv_path):
+        try:
+            tide_load_df = pd.read_csv(
+                tide_csv_path,
+                parse_dates=['DateTime'],
+                dtype=_TIDE_CSV_STRING_DTYPES,
+            )
+            if (
+                not tide_load_df.empty
+                and {'DateTime', 'TIDE'}.issubset(tide_load_df.columns)
+            ):
+                first_row = tide_load_df.iloc[0]
+                status_raw = (
+                    _clean_meta_val(first_row['cache_status'])
+                    if 'cache_status' in tide_load_df.columns
+                    else 'ok'
+                )
+                cache_status = str(status_raw or 'ok').strip().lower()
+
+                if (
+                    'requested_datum' in tide_load_df.columns
+                    and pd.notna(first_row['requested_datum'])
+                ):
+                    cached_datum = str(first_row['requested_datum']).strip().upper()
+                elif (
+                    'used_datum' in tide_load_df.columns
+                    and pd.notna(first_row['used_datum'])
+                ):
+                    cached_datum = str(first_row['used_datum']).strip().upper()
+                else:
+                    cached_datum = ''
+
+                datum_ok = (cached_datum == req_datum) if req_datum else True
+
+                has_win_s = (
+                    'window_start' in tide_load_df.columns
+                    and pd.notna(first_row['window_start'])
+                )
+                has_win_e = (
+                    'window_end' in tide_load_df.columns
+                    and pd.notna(first_row['window_end'])
+                )
+
+                if cache_status == 'empty':
+                    win_s = _naive_ts(first_row['window_start']) if has_win_s else pd.NaT
+                    win_e = _naive_ts(first_row['window_end']) if has_win_e else pd.NaT
+                    start_ok = bool(
+                        pd.notna(win_s)
+                        and win_s <= req_start + _TIDE_CACHE_EDGE_TOLERANCE
+                    )
+                    end_ok = bool(
+                        pd.notna(win_e)
+                        and win_e >= req_end - _TIDE_CACHE_EDGE_TOLERANCE
+                    )
+                    if datum_ok and start_ok and end_ok:
+                        logger.info(
+                            'Cached no-prediction tidal entry in %s matches '
+                            'datum/window; skipping API fetch.',
+                            tide_csv_path,
+                        )
+                        return None, _restore_tidal_info(
+                            first_row, tide_load_df.columns
+                        )
+                else:
+                    dt_col = _naive_series(tide_load_df['DateTime'])
+                    tide_load_df['DateTime'] = dt_col
+                    valid_times = dt_col.dropna()
+                    if has_win_s and has_win_e:
+                        win_s = _naive_ts(first_row['window_start'])
+                        win_e = _naive_ts(first_row['window_end'])
+                        start_ok = bool(
+                            not valid_times.empty
+                            and win_s <= req_start + _TIDE_CACHE_EDGE_TOLERANCE
+                        )
+                        end_ok = bool(
+                            not valid_times.empty
+                            and win_e >= req_end - _TIDE_CACHE_EDGE_TOLERANCE
+                        )
+                    elif not valid_times.empty:
+                        start_ok = bool(
+                            valid_times.min() <= req_start + _TIDE_CACHE_EDGE_TOLERANCE
+                        )
+                        end_ok = bool(
+                            valid_times.max() >= req_end - _TIDE_CACHE_EDGE_TOLERANCE
+                        )
+                    else:
+                        start_ok = False
+                        end_ok = False
+
+                    if datum_ok and start_ok and end_ok:
+                        mask = (dt_col >= req_start) & (dt_col <= req_end)
+                        sliced = tide_load_df.loc[mask].copy()
+                        restored_info = _restore_tidal_info(
+                            first_row, tide_load_df.columns
+                        )
+                        if not sliced.empty:
+                            logger.info(
+                                'Loading pre-fetched tidal data from %s',
+                                tide_csv_path,
+                            )
+                            cols_to_drop = [
+                                c for c in _TIDE_META_COLS if c in sliced.columns
+                            ]
+                            return sliced.drop(columns=cols_to_drop), restored_info
+                        return None, restored_info
+
+                logger.info(
+                    'Cached tidal data in %s does not match requested datum/window '
+                    '(status=%s, datum_ok=%s, start_ok=%s, end_ok=%s); re-fetching.',
+                    tide_csv_path,
+                    cache_status,
+                    datum_ok,
+                    start_ok,
+                    end_ok,
+                )
+        except Exception as ex:
+            logger.debug('Failed to load cached tidal data from %s: %s', tide_csv_path, ex)
+
+    # Cache miss or stale cache: expand fetch to full run_window when available
+    # so subsequent casts/plots reuse one complete prediction span.
+    fetch_start = req_start.to_pydatetime()
+    fetch_end = req_end.to_pydatetime()
+    run_win = parse_run_window(prop, logger)
+    if run_win is not None:
+        rw_s = _naive_ts(run_win[0]).to_pydatetime()
+        rw_e = _naive_ts(run_win[1]).to_pydatetime()
+        fetch_start = min(fetch_start, rw_s)
+        fetch_end = max(fetch_end, rw_e)
+
+    fetch_fn = fetcher if fetcher is not None else get_station_tidal_data
+    logger.info('Fetching tidal predictions from API...')
+    fetched_df, tidal_info_fetched = fetch_fn(
+        fetch_start, fetch_end, prop, station_id, logger
+    )
+    raw_status = None
+    if tidal_info_fetched is not None:
+        if (
+            isinstance(tidal_info_fetched, dict)
+            and 'fetch_status' in tidal_info_fetched
+        ):
+            raw_status = tidal_info_fetched.get('fetch_status')
+        else:
+            raw_status = getattr(tidal_info_fetched, 'fetch_status', None)
+        for key in (
+            'tidal_station_id',
+            'tidal_station_name',
+            'tidal_station_distance',
+            'used_datum',
+        ):
+            if key in tidal_info_fetched:
+                tidal_info[key] = tidal_info_fetched[key]
+
+    has_predictions = fetched_df is not None and len(fetched_df) > 0
+    df_complete_attr = (
+        bool(getattr(fetched_df, 'attrs', {}).get('complete', True))
+        if has_predictions
+        else False
+    )
+    if has_predictions:
+        fetched_df = fetched_df.copy()
+        fetched_df['DateTime'] = _naive_series(fetched_df['DateTime'])
+
+    if raw_status is None:
+        if has_predictions:
+            fetch_status = 'ok' if df_complete_attr else 'incomplete'
+        else:
+            fetch_status = 'unknown'
+    else:
+        fetch_status = str(raw_status).strip().lower()
+        if has_predictions and not df_complete_attr and fetch_status == 'ok':
+            fetch_status = 'incomplete'
+
+    can_cache_ok = False
+    if has_predictions and fetch_status == 'ok':
+        valid_dt = fetched_df['DateTime'].dropna()
+        if not valid_dt.empty:
+            fs_ts = _naive_ts(fetch_start)
+            fe_ts = _naive_ts(fetch_end)
+            spans_window = bool(
+                valid_dt.min() <= fs_ts + _TIDE_CACHE_EDGE_TOLERANCE
+                and valid_dt.max() >= fe_ts - _TIDE_CACHE_EDGE_TOLERANCE
+            )
+            diffs = valid_dt.sort_values().diff().dropna()
+            no_chunk_hole = bool(
+                diffs.empty or diffs.max() <= _TIDE_CACHE_MAX_INTERNAL_GAP
+            )
+            can_cache_ok = spans_window and no_chunk_hole
+
+    # Cache 'empty' only when CO-OPS explicitly reported no predictions, and
+    # cache 'ok' only when every chunk succeeded across the full fetch window.
+    can_cache_empty = (not has_predictions) and (fetch_status == 'no_predictions')
+
+    if tide_csv_path and (can_cache_ok or can_cache_empty):
+        tmp_path = f'{tide_csv_path}.{os.getpid()}.{threading.get_ident()}.tmp'
+        try:
+            os.makedirs(os.path.dirname(tide_csv_path) or '.', exist_ok=True)
+            if can_cache_ok:
+                tide_save_df = fetched_df.copy()
+                tide_save_df['tidal_station_id'] = tidal_info.get('tidal_station_id')
+                tide_save_df['tidal_station_name'] = tidal_info.get('tidal_station_name')
+                tide_save_df['tidal_station_distance'] = tidal_info.get('tidal_station_distance')
+                tide_save_df['used_datum'] = tidal_info.get('used_datum')
+                tide_save_df['requested_datum'] = req_datum or None
+                tide_save_df['window_start'] = _naive_ts(fetch_start).isoformat()
+                tide_save_df['window_end'] = _naive_ts(fetch_end).isoformat()
+                tide_save_df['cache_status'] = 'ok'
+            else:
+                tide_save_df = pd.DataFrame(
+                    [
+                        {
+                            'DateTime': pd.NaT,
+                            'TIDE': np.nan,
+                            'tidal_station_id': tidal_info.get('tidal_station_id'),
+                            'tidal_station_name': tidal_info.get('tidal_station_name'),
+                            'tidal_station_distance': tidal_info.get('tidal_station_distance'),
+                            'used_datum': tidal_info.get('used_datum'),
+                            'requested_datum': req_datum or None,
+                            'window_start': _naive_ts(fetch_start).isoformat(),
+                            'window_end': _naive_ts(fetch_end).isoformat(),
+                            'cache_status': 'empty',
+                        }
+                    ]
+                )
+            tide_save_df.to_csv(tmp_path, index=False)
+            os.replace(tmp_path, tide_csv_path)
+            logger.debug(
+                'Saved tidal cache (%s) to %s for reuse.',
+                'ok' if can_cache_ok else 'empty',
+                tide_csv_path,
+            )
+        except Exception as ex:
+            logger.warning('Could not save tidal data to %s: %s', tide_csv_path, ex)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+    elif tide_csv_path:
+        logger.info(
+            'Skipping tidal cache write for station %s (status=%s, '
+            'has_predictions=%s); subsequent calls will retry the API.',
+            station_id,
+            fetch_status,
+            has_predictions,
+        )
+
+    if not has_predictions:
+        return None, tidal_info
+
+    mask = (fetched_df['DateTime'] >= req_start) & (fetched_df['DateTime'] <= req_end)
+    sliced_fetched = fetched_df.loc[mask].copy()
+    return (sliced_fetched if not sliced_fetched.empty else None), tidal_info
+
+
 
 
 def _circular_mean_deg(angles_deg) -> float:
@@ -188,16 +557,19 @@ def skill_scalar(
         wof = None
         tidal_data = None
         if name_var == 'wl' and prop.ofs[0] != 'l':
-            # tidal_info contains the 'used_datum' that successfully returned data
-            tidal_data, tidal_info = get_station_tidal_data(
-                df_paired['DateTime'].min().to_pydatetime(),
-                df_paired['DateTime'].max().to_pydatetime(),
-                prop, station_id, logger
+            start_dt = df_paired['DateTime'].min().to_pydatetime()
+            end_dt = df_paired['DateTime'].max().to_pydatetime()
+            tidal_data, tidal_info = load_or_fetch_tidal_predictions(
+                start_dt, end_dt, prop, station_id, logger
             )
 
             # Skip WOF if retrieved datum differs from requested model datum
             # This prevents bias in crossing logic caused by vertical reference offsets
-            if tidal_data is not None and tidal_info.get('used_datum') == prop.datum:
+            if (
+                tidal_data is not None
+                and str(tidal_info.get('used_datum') or '').upper()
+                == str(prop.datum or '').upper()
+            ):
                 tides = pd.merge(df_paired, tidal_data, on='DateTime').reset_index()
                 wof = nos_metrics.worst_case_outlier_frequency(
                     tides['OFS'],
