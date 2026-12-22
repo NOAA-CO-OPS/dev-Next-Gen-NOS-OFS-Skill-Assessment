@@ -12,8 +12,9 @@ of overlapping stations. The workflow includes:
 4. Generating comparative Plotly time series for paired variables.
 5. Generating Plotly statistical comparisons (RMSE, Bias, Central Frequency)
    across all stations, including station-by-station horizontal Cleveland dot
-   plots for RMSE and Central Frequency, pairwise 1:1 scatter grids (1 panel
-   for 2 models, 1x3 grid for 3 models, 2x3 grid for 4 models), optional
+   plots and pairwise 1:1 scatter grids with an interactive RMSE/Bias/Central
+   Frequency toggle (1 panel for 2 models, 1x3
+   grid for 3 models, 2x3 grid for 4 models), optional
    grouped bar charts, and interactive Map views with dropdowns.
 
 Created on Mon Jul  6 13:58:20 2026
@@ -956,6 +957,7 @@ def _add_scatter_corridors(
     row=None,
     col=None,
     shown_legend=None,
+    visible=True,
 ):
     """Add non-overlapping red/yellow/green pass-fail background zones to 1:1 scatter."""
     red_fill = 'rgba(220, 80, 80, 0.25)'
@@ -982,6 +984,7 @@ def _add_scatter_corridors(
             line=dict(width=0, color='rgba(0,0,0,0)'),
             name=legend_name or '',
             showlegend=show_in_legend,
+            visible=visible,
             hoverinfo='skip',
         )
         if row is not None and col is not None:
@@ -1026,8 +1029,7 @@ def _add_scatter_corridors(
     _add_zone(sx0, sx1, sy0, sy1, green_fill, legend_name='Both Pass')
 
 
-def _add_scatter_annotations(
-    fig,
+def _build_scatter_annotations(
     stat_key,
     ofs1_name,
     ofs2_name,
@@ -1036,34 +1038,35 @@ def _add_scatter_annotations(
     yref='paper',
     compact=False,
 ):
-    """Add directional comparison text annotations to a 1:1 scatter panel."""
+    """Return directional/quadrant annotation dicts for a 1:1 scatter panel."""
     dir_size = 11 if compact else 14
     if stat_key != 'bias':
-        fig.add_annotation(
-            text=f'Higher {stat_display} for {ofs2_name}',
-            xref=xref,
-            yref=yref,
-            x=0.02,
-            y=0.98,
-            xanchor='left',
-            yanchor='top',
-            showarrow=False,
-            font=dict(family=_PLOT_FONT, size=dir_size, color=_TEXT_PRIMARY),
-            borderwidth=0,
-        )
-        fig.add_annotation(
-            text=f'Higher {stat_display} for {ofs1_name}',
-            xref=xref,
-            yref=yref,
-            x=0.98,
-            y=0.02,
-            xanchor='right',
-            yanchor='bottom',
-            showarrow=False,
-            font=dict(family=_PLOT_FONT, size=dir_size, color=_TEXT_PRIMARY),
-            borderwidth=0,
-        )
-        return
+        return [
+            dict(
+                text=f'Higher {stat_display} for {ofs2_name}',
+                xref=xref,
+                yref=yref,
+                x=0.02,
+                y=0.98,
+                xanchor='left',
+                yanchor='top',
+                showarrow=False,
+                font=dict(family=_PLOT_FONT, size=dir_size, color=_TEXT_PRIMARY),
+                borderwidth=0,
+            ),
+            dict(
+                text=f'Higher {stat_display} for {ofs1_name}',
+                xref=xref,
+                yref=yref,
+                x=0.98,
+                y=0.02,
+                xanchor='right',
+                yanchor='bottom',
+                showarrow=False,
+                font=dict(family=_PLOT_FONT, size=dir_size, color=_TEXT_PRIMARY),
+                borderwidth=0,
+            ),
+        ]
 
     anno_size = 10 if compact else 12
     quadrants = [
@@ -1096,8 +1099,8 @@ def _add_scatter_annotations(
             f'<i>{ofs2_name} overprediction,<br>{ofs1_name} overprediction</i>',
         ),
     ]
-    for x_pos, y_pos, x_anc, y_anc, text in quadrants:
-        fig.add_annotation(
+    return [
+        dict(
             text=text,
             xref=xref,
             yref=yref,
@@ -1109,6 +1112,31 @@ def _add_scatter_annotations(
             font=dict(family=_PLOT_FONT, size=anno_size, color=_TEXT_PRIMARY),
             borderwidth=0,
         )
+        for x_pos, y_pos, x_anc, y_anc, text in quadrants
+    ]
+
+
+def _add_scatter_annotations(
+    fig,
+    stat_key,
+    ofs1_name,
+    ofs2_name,
+    stat_display,
+    xref='paper',
+    yref='paper',
+    compact=False,
+):
+    """Add directional comparison text annotations to a 1:1 scatter panel."""
+    for ann in _build_scatter_annotations(
+        stat_key,
+        ofs1_name,
+        ofs2_name,
+        stat_display,
+        xref=xref,
+        yref=yref,
+        compact=compact,
+    ):
+        fig.add_annotation(**ann)
 
 
 def _compute_pass_mask(series_num, stat_key, x1):
@@ -1501,6 +1529,417 @@ def _build_pairwise_scatter_figure(
         margin=dict(t=165, b=85, l=80, r=40),
         height=grid_height,
         width=1480,
+    )
+    return fig
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
+def _build_combined_pairwise_scatter_figure(
+    var_data,
+    models,
+    stats_to_plot,
+    display_var,
+    cast_title,
+    start_str,
+    end_str,
+    x1,
+):
+    """Build single 1:1 pairwise scatter figure with an interactive RMSE/Bias/CF toggle."""
+    if var_data is None or var_data.empty or len(models) < 2:
+        return None
+
+    pairs = list(itertools.combinations(models, 2))
+    is_two_model = len(models) == 2
+
+    # Collect statistics that have at least one valid paired station
+    stat_specs = []
+    for stat_key, stat_display in stats_to_plot.items():
+        stat_cols = [
+            f"{stat_key}_{m['key']}"
+            for m in models
+            if f"{stat_key}_{m['key']}" in var_data.columns
+        ]
+        if len(stat_cols) < 2:
+            continue
+        valid_per_row = (
+            var_data[stat_cols]
+            .apply(pd.to_numeric, errors='coerce')
+            .notna()
+            .sum(axis=1)
+        )
+        if (valid_per_row >= 2).sum() == 0:
+            continue
+        pooled_vals = pd.concat(
+            [pd.to_numeric(var_data[c], errors='coerce') for c in stat_cols],
+            ignore_index=True,
+        ).dropna()
+        if pooled_vals.empty:
+            continue
+
+        pair_dfs = []
+        any_pair_valid = False
+        for mx, my in pairs:
+            col_x = f"{stat_key}_{mx['key']}"
+            col_y = f"{stat_key}_{my['key']}"
+            if col_x in var_data.columns and col_y in var_data.columns:
+                sx_num = pd.to_numeric(var_data[col_x], errors='coerce')
+                sy_num = pd.to_numeric(var_data[col_y], errors='coerce')
+                valid_pair = var_data[sx_num.notna() & sy_num.notna()]
+            else:
+                valid_pair = var_data.iloc[0:0]
+            if not valid_pair.empty:
+                any_pair_valid = True
+            pair_dfs.append(valid_pair)
+
+        if not any_pair_valid:
+            continue
+
+        axis_range, safe_x, safe_y = _compute_axis_bounds(
+            pooled_vals, stat_key, x1
+        )
+        stat_specs.append(
+            {
+                'stat_key': stat_key,
+                'stat_display': stat_display,
+                'axis_range': axis_range,
+                'safe_x': safe_x,
+                'safe_y': safe_y,
+                'pair_dfs': pair_dfs,
+            }
+        )
+
+    if not stat_specs:
+        return None
+
+    if is_two_model:
+        fig = go.Figure()
+        base_annotations = []
+        n_cols = 1
+        n_rows = 1
+    else:
+        n_cols = 3
+        n_rows = 1 if len(pairs) <= 3 else 2
+        subplot_titles = [
+            f"<b>{mx['label']} vs {my['label']}</b>" for mx, my in pairs
+        ]
+        fig = make_subplots(
+            rows=n_rows,
+            cols=n_cols,
+            subplot_titles=subplot_titles,
+            horizontal_spacing=0.07,
+            vertical_spacing=0.14 if n_rows > 1 else 0.08,
+        )
+        for ann in fig.layout.annotations:
+            ann.font = dict(family=_PLOT_FONT, size=12, color=_TEXT_PRIMARY)
+        base_annotations = [ann.to_plotly_json() for ann in fig.layout.annotations]
+
+    stat_trace_ranges = []
+    stat_layouts = []
+    models_line = _format_models_header(models, max_per_line=4)
+
+    for s_idx, spec in enumerate(stat_specs):
+        stat_key = spec['stat_key']
+        stat_display = spec['stat_display']
+        axis_range = spec['axis_range']
+        safe_x = spec['safe_x']
+        safe_y = spec['safe_y']
+        pair_dfs = spec['pair_dfs']
+        is_initial = s_idx == 0
+
+        start_trace_idx = len(fig.data)
+        shown_legend = set()
+        stat_annotations = list(base_annotations)
+        axis_updates = {}
+        val_fmt = '.2f}%' if stat_key == 'central_freq' else '.3f}'
+
+        for pair_idx, ((mx, my), valid_pair) in enumerate(
+            zip(pairs, pair_dfs), start=1
+        ):
+            row = None if is_two_model else (pair_idx - 1) // n_cols + 1
+            col = None if is_two_model else (pair_idx - 1) % n_cols + 1
+            axis_suffix = '' if pair_idx == 1 else str(pair_idx)
+
+            if axis_range is not None:
+                if safe_x is not None and safe_y is not None:
+                    _add_scatter_corridors(
+                        fig,
+                        axis_range,
+                        safe_x,
+                        safe_y,
+                        row=row,
+                        col=col,
+                        shown_legend=shown_legend,
+                        visible=is_initial,
+                    )
+                diag_trace = go.Scatter(
+                    x=axis_range,
+                    y=axis_range,
+                    mode='lines',
+                    name='1:1 Line',
+                    hoverinfo='skip',
+                    showlegend=False,
+                    visible=is_initial,
+                    line=dict(color='black', dash='dash', width=1),
+                )
+                if is_two_model:
+                    fig.add_trace(diag_trace)
+                else:
+                    fig.add_trace(diag_trace, row=row, col=col)
+
+            if not valid_pair.empty:
+                show_stations = 'Stations' not in shown_legend
+                if show_stations:
+                    shown_legend.add('Stations')
+                col_x = f"{stat_key}_{mx['key']}"
+                col_y = f"{stat_key}_{my['key']}"
+                pair_hover = (
+                    '<b>Station ID:</b> %{customdata}<br><b>'
+                    f"{mx['label']}:</b> %{{x:{val_fmt}<br><b>"
+                    f"{my['label']}:</b> %{{y:{val_fmt}<extra></extra>"
+                )
+                pts_trace = go.Scatter(
+                    x=valid_pair[col_x],
+                    y=valid_pair[col_y],
+                    mode='markers',
+                    customdata=valid_pair['ID'],
+                    hovertemplate=pair_hover,
+                    name='Stations',
+                    showlegend=show_stations,
+                    visible=is_initial,
+                    marker=dict(
+                        size=9 if is_two_model else 8,
+                        color=_TEXT_PRIMARY,
+                        opacity=0.85,
+                        line=dict(color='white', width=0.8),
+                    ),
+                )
+                if is_two_model:
+                    fig.add_trace(pts_trace)
+                else:
+                    fig.add_trace(pts_trace, row=row, col=col)
+
+            stat_annotations.extend(
+                _build_scatter_annotations(
+                    stat_key,
+                    mx['short'],
+                    my['short'],
+                    stat_display,
+                    xref='paper' if is_two_model else f'x{axis_suffix} domain',
+                    yref='paper' if is_two_model else f'y{axis_suffix} domain',
+                    compact=not is_two_model,
+                )
+            )
+
+            x_key = f'xaxis{axis_suffix}'
+            y_key = f'yaxis{axis_suffix}'
+            axis_updates[f'{x_key}.title.text'] = f"{mx['axis_name']} {stat_display}"
+            axis_updates[f'{y_key}.title.text'] = f"{my['axis_name']} {stat_display}"
+            axis_updates[f'{x_key}.range'] = axis_range
+            axis_updates[f'{y_key}.range'] = axis_range
+            axis_updates[f'{x_key}.autorange'] = False
+            axis_updates[f'{y_key}.autorange'] = False
+            axis_updates[f'{x_key}.zeroline'] = stat_key == 'bias'
+            axis_updates[f'{y_key}.zeroline'] = stat_key == 'bias'
+
+        end_trace_idx = len(fig.data)
+        stat_trace_ranges.append((start_trace_idx, end_trace_idx))
+
+        if is_two_model:
+            m1, m2 = models
+            scat_title = (
+                f'<span style="color:{_TEXT_PRIMARY}"><b>{m1["label"]} vs {m2["label"]}<br>'
+                f'{stat_display}: {display_var} ({cast_title})</b></span><br>'
+                f'<span style="font-size:13px;color:{_TEXT_MUTED}">'
+                f'{start_str} – {end_str} UTC</span>'
+            )
+        else:
+            scat_title = (
+                f'<span style="color:{_TEXT_PRIMARY}"><b>{stat_display} Pairwise Comparison: '
+                f'{display_var} ({cast_title})</b></span><br>'
+                f'<span style="font-size:13px;color:{_TEXT_SECONDARY}">{models_line}</span><br>'
+                f'<span style="font-size:12px;color:{_TEXT_MUTED}">'
+                f'{start_str} – {end_str} UTC</span>'
+            )
+
+        layout_patch = {
+            'title.text': scat_title,
+            'annotations': stat_annotations,
+            **axis_updates,
+        }
+        stat_layouts.append(layout_patch)
+
+    # Apply initial stat axes styling & annotations
+    init_spec = stat_specs[0]
+    init_stat_key = init_spec['stat_key']
+    init_stat_display = init_spec['stat_display']
+    init_range = init_spec['axis_range']
+    init_layout = stat_layouts[0]
+
+    for pair_idx, (mx, my) in enumerate(pairs, start=1):
+        axis_suffix = '' if pair_idx == 1 else str(pair_idx)
+        row = None if is_two_model else (pair_idx - 1) // n_cols + 1
+        col = None if is_two_model else (pair_idx - 1) % n_cols + 1
+        x_kwargs = dict(
+            title_text=f"{mx['axis_name']} {init_stat_display}",
+            range=init_range,
+            title_font=dict(
+                family=_PLOT_FONT,
+                color=_TEXT_PRIMARY,
+                size=16 if is_two_model else 14,
+            ),
+            mirror=True,
+            ticks='outside',
+            ticklen=4,
+            tickcolor=_SPREAD_LINE,
+            showline=True,
+            linecolor=_SPREAD_LINE,
+            linewidth=1.1,
+            showgrid=True,
+            gridcolor=_GRID_LINE,
+            tickfont=dict(
+                family=_PLOT_FONT,
+                color=_TEXT_SECONDARY,
+                size=13 if is_two_model else 12,
+            ),
+            zeroline=(init_stat_key == 'bias'),
+            zerolinewidth=1,
+            zerolinecolor=_TEXT_SECONDARY,
+        )
+        y_kwargs = dict(
+            title_text=f"{my['axis_name']} {init_stat_display}",
+            range=init_range,
+            title_font=dict(
+                family=_PLOT_FONT,
+                color=_TEXT_PRIMARY,
+                size=16 if is_two_model else 14,
+            ),
+            mirror=True,
+            ticks='outside',
+            ticklen=4,
+            tickcolor=_SPREAD_LINE,
+            showline=True,
+            linecolor=_SPREAD_LINE,
+            linewidth=1.1,
+            showgrid=True,
+            gridcolor=_GRID_LINE,
+            tickfont=dict(
+                family=_PLOT_FONT,
+                color=_TEXT_SECONDARY,
+                size=13 if is_two_model else 12,
+            ),
+            scaleanchor='x' if is_two_model else f'x{axis_suffix}',
+            scaleratio=1,
+            zeroline=(init_stat_key == 'bias'),
+            zerolinewidth=1,
+            zerolinecolor=_TEXT_SECONDARY,
+        )
+        if is_two_model:
+            fig.update_xaxes(**x_kwargs)
+            fig.update_yaxes(**y_kwargs)
+        else:
+            fig.update_xaxes(**x_kwargs, row=row, col=col)
+            fig.update_yaxes(**y_kwargs, row=row, col=col)
+
+    total_traces = len(fig.data)
+    show_toggle = len(stat_specs) > 1
+    updatemenus = []
+    if show_toggle:
+        buttons = []
+        for (start_i, end_i), spec, layout_patch in zip(
+            stat_trace_ranges, stat_specs, stat_layouts
+        ):
+            vis = [
+                start_i <= idx < end_i for idx in range(total_traces)
+            ]
+            buttons.append(
+                dict(
+                    label=spec['stat_display'],
+                    method='update',
+                    args=[{'visible': vis}, layout_patch],
+                )
+            )
+        if is_two_model:
+            menu_y = 1.115
+        elif n_rows == 1:
+            menu_y = 1.205
+        else:
+            menu_y = 1.092
+
+        updatemenus = [
+            dict(
+                type='buttons',
+                direction='right',
+                active=0,
+                showactive=True,
+                x=0.5,
+                xanchor='center',
+                y=menu_y,
+                yanchor='bottom',
+                pad=dict(t=4, b=4, l=6, r=6),
+                buttons=buttons,
+                font=dict(size=12, color=_TEXT_PRIMARY, family=_PLOT_FONT),
+                bgcolor=_PANEL_BG,
+                bordercolor=_PANEL_BORDER,
+                borderwidth=1,
+            )
+        ]
+
+    if is_two_model:
+        fig_height = 785 if show_toggle else 730
+        fig_width = 720
+        top_margin = 185 if show_toggle else 135
+        bottom_margin = 95
+        legend_y = 1.024 if show_toggle else 1.02
+        title_y = 0.985
+    else:
+        fig_height = (
+            (695 if show_toggle else 650)
+            if n_rows == 1
+            else (1195 if show_toggle else 1150)
+        )
+        fig_width = 1480
+        top_margin = 215 if show_toggle else 165
+        bottom_margin = 85
+        legend_y = (
+            (1.086 if show_toggle else 1.09)
+            if n_rows == 1
+            else (1.038 if show_toggle else 1.05)
+        )
+        title_y = 0.985 if n_rows == 2 else 0.98
+
+    fig.update_layout(
+        title=dict(
+            text=init_layout['title.text'],
+            font=dict(size=17, color=_TEXT_PRIMARY, family=_PLOT_FONT),
+            y=title_y,
+            yref='container',
+            x=0.5,
+            xanchor='center',
+            yanchor='top',
+        ),
+        annotations=init_layout['annotations'],
+        updatemenus=updatemenus,
+        font=dict(family=_PLOT_FONT, color=_TEXT_SECONDARY),
+        template='plotly_white',
+        hovermode='closest',
+        hoverlabel=dict(
+            bgcolor='white',
+            bordercolor=_PANEL_BORDER,
+            font=dict(family=_PLOT_FONT, size=13, color=_TEXT_PRIMARY),
+        ),
+        legend=dict(
+            orientation='h',
+            yanchor='bottom',
+            y=legend_y,
+            xanchor='center',
+            x=0.5,
+            font=dict(size=12, color=_TEXT_SECONDARY),
+            itemclick=False,
+            itemdoubleclick=False,
+        ),
+        margin=dict(t=top_margin, b=bottom_margin, l=80, r=40),
+        height=fig_height,
+        width=fig_width,
     )
     return fig
 
@@ -2234,6 +2673,819 @@ def _write_central_freq_summary_dotplot(
         vis_dir,
         logger,
     )
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
+def _build_combined_cleveland_summary_dotplot_figure(
+    bar_data,
+    models,
+    stats_to_plot,
+    var_name,
+    base_var,
+    display_var,
+    cast_title,
+    start_str,
+    end_str,
+    x1,
+    logger,
+):
+    """Build single horizontal Cleveland dot plot with RMSE/Bias/CF toggle + per-stat sort."""
+    if bar_data is None or bar_data.empty or not models:
+        return None
+
+    unit_str = _extract_stat_unit(var_name, base_var, logger)
+    raw_specs = []
+
+    for stat_key, stat_display in stats_to_plot.items():
+        stat_cols = [
+            f"{stat_key}_{m['key']}"
+            for m in models
+            if f"{stat_key}_{m['key']}" in bar_data.columns
+        ]
+        if not stat_cols:
+            continue
+
+        df_plot = bar_data.copy()
+        numeric_stat = pd.DataFrame(index=df_plot.index)
+        for m in models:
+            col_m = f"{stat_key}_{m['key']}"
+            if col_m in df_plot.columns:
+                numeric_stat[m['key']] = pd.to_numeric(
+                    df_plot[col_m], errors='coerce'
+                )
+
+        has_any_valid = numeric_stat.notna().any(axis=1)
+        df_plot = df_plot[has_any_valid].reset_index(drop=True)
+        numeric_stat = numeric_stat.loc[has_any_valid].reset_index(drop=True)
+        if df_plot.empty:
+            continue
+
+        active_models = [
+            m
+            for m in models
+            if m['key'] in numeric_stat.columns
+            and not numeric_stat[m['key']].isna().all()
+        ]
+        if not active_models:
+            continue
+
+        all_vals = [
+            float(v)
+            for m in active_models
+            for v in numeric_stat[m['key']]
+            if pd.notna(v) and math.isfinite(float(v))
+        ]
+        if not all_vals:
+            continue
+
+        df_plot['_label'] = _station_x_labels(df_plot, base_var)
+        df_plot['_spread'] = (
+            numeric_stat.max(axis=1) - numeric_stat.min(axis=1)
+        ).fillna(0.0)
+
+        if stat_key == 'rmse':
+            df_plot['_best_metric'] = numeric_stat.mean(axis=1)
+            df_plot['_worst_metric'] = numeric_stat.max(axis=1)
+            best_idx = (
+                df_plot['_best_metric']
+                .sort_values(ascending=True, kind='mergesort', na_position='last')
+                .index
+            )
+            best_btn_label = 'Lowest RMSE First'
+            worst_btn_label = 'Highest RMSE First'
+        elif stat_key == 'bias':
+            abs_stat = numeric_stat.abs()
+            df_plot['_best_metric'] = abs_stat.mean(axis=1)
+            df_plot['_worst_metric'] = abs_stat.max(axis=1)
+            best_idx = (
+                df_plot['_best_metric']
+                .sort_values(ascending=True, kind='mergesort', na_position='last')
+                .index
+            )
+            best_btn_label = 'Lowest |Bias| First'
+            worst_btn_label = 'Highest |Bias| First'
+        else:  # central_freq
+            df_plot['_best_metric'] = numeric_stat.mean(axis=1)
+            df_plot['_worst_metric'] = numeric_stat.min(axis=1)
+            best_idx = (
+                df_plot['_best_metric']
+                .sort_values(ascending=False, kind='mergesort', na_position='last')
+                .index
+            )
+            best_btn_label = 'Highest CF First'
+            worst_btn_label = 'Lowest CF First'
+
+        df_plot = df_plot.loc[best_idx].reset_index(drop=True)
+        numeric_stat = numeric_stat.loc[best_idx].reset_index(drop=True)
+        labels_best = df_plot['_label'].tolist()
+        n_stations = len(labels_best)
+
+        order_best_bottom_up = list(reversed(range(n_stations)))
+        if stat_key in ('rmse', 'bias'):
+            worst_sorted = (
+                df_plot['_worst_metric']
+                .sort_values(ascending=False, kind='mergesort', na_position='last')
+                .index
+            )
+        else:
+            worst_sorted = (
+                df_plot['_worst_metric']
+                .sort_values(ascending=True, kind='mergesort', na_position='last')
+                .index
+            )
+        spread_sorted = (
+            df_plot['_spread']
+            .sort_values(ascending=False, kind='mergesort', na_position='last')
+            .index
+        )
+        order_worst_bottom_up = list(reversed(worst_sorted.tolist()))
+        order_spread_bottom_up = list(reversed(spread_sorted.tolist()))
+
+        shapes = []
+        thresh_annos = []
+        if stat_key == 'rmse':
+            x_min = 0.0
+            x_max = _ymax_for_rmse(all_vals, x1)
+            x_axis_title = _rmse_axis_title(var_name, base_var, logger)
+            metric_title = 'RMSE'
+            hover_val_str = _rmse_value_with_unit(
+                '%{x:.3f}', var_name, base_var, logger
+            )
+            if x1 > 0:
+                shapes.append(
+                    dict(
+                        type='rect',
+                        xref='x',
+                        yref='y domain',
+                        x0=0.0,
+                        x1=x1,
+                        y0=0.0,
+                        y1=1.0,
+                        fillcolor=_PASS_TINT,
+                        line=dict(width=0),
+                        layer='below',
+                    )
+                )
+                shapes.append(
+                    dict(
+                        type='line',
+                        xref='x',
+                        yref='y domain',
+                        x0=x1,
+                        x1=x1,
+                        y0=0.0,
+                        y1=1.0,
+                        line=dict(color=_CRIMSON, width=1.8, dash='solid'),
+                    )
+                )
+                t_txt = _rmse_value_with_unit(x1, var_name, base_var, logger)
+                thresh_annos.append(
+                    dict(
+                        text=f'<b>Target ({t_txt})</b>',
+                        xref='x',
+                        yref='y domain',
+                        x=x1,
+                        y=1.0,
+                        xanchor='center',
+                        yanchor='bottom',
+                        showarrow=False,
+                        font=dict(color=_CRIMSON, size=12, family=_PLOT_FONT),
+                    )
+                )
+        elif stat_key == 'bias':
+            max_abs = max(abs(v) for v in all_vals)
+            if x1 > 0:
+                max_abs = max(max_abs, x1 * 1.6)
+            bound = max_abs * 1.15 if max_abs > 0 else 0.5
+            x_min = -bound
+            x_max = bound
+            x_axis_title = f'Bias ({unit_str})' if unit_str else 'Bias'
+            metric_title = 'Bias'
+            hover_val_str = f'%{{x:+.3f}} {unit_str}'.strip()
+            if x1 > 0:
+                shapes.append(
+                    dict(
+                        type='rect',
+                        xref='x',
+                        yref='y domain',
+                        x0=-x1,
+                        x1=x1,
+                        y0=0.0,
+                        y1=1.0,
+                        fillcolor=_PASS_TINT,
+                        line=dict(width=0),
+                        layer='below',
+                    )
+                )
+            shapes.append(
+                dict(
+                    type='line',
+                    xref='x',
+                    yref='y domain',
+                    x0=0.0,
+                    x1=0.0,
+                    y0=0.0,
+                    y1=1.0,
+                    line=dict(color=_SPREAD_LINE, width=1.2, dash='dash'),
+                    layer='below',
+                )
+            )
+            if x1 > 0:
+                for edge_x in (-x1, x1):
+                    shapes.append(
+                        dict(
+                            type='line',
+                            xref='x',
+                            yref='y domain',
+                            x0=edge_x,
+                            x1=edge_x,
+                            y0=0.0,
+                            y1=1.0,
+                            line=dict(color=_CRIMSON, width=1.8, dash='solid'),
+                        )
+                    )
+                t_txt = _rmse_value_with_unit(x1, var_name, base_var, logger)
+                thresh_annos.append(
+                    dict(
+                        text=f'<b>Target (±{t_txt})</b>',
+                        xref='x',
+                        yref='y domain',
+                        x=0.0,
+                        y=1.0,
+                        xanchor='center',
+                        yanchor='bottom',
+                        showarrow=False,
+                        font=dict(color=_CRIMSON, size=12, family=_PLOT_FONT),
+                    )
+                )
+        else:  # central_freq
+            x_min = _cf_xmin(all_vals)
+            x_max = 101.5
+            x_axis_title = 'Central frequency (%)'
+            metric_title = 'Central Frequency'
+            hover_val_str = '%{x:.2f}%'
+            shapes.append(
+                dict(
+                    type='rect',
+                    xref='x',
+                    yref='y domain',
+                    x0=90.0,
+                    x1=100.0,
+                    y0=0.0,
+                    y1=1.0,
+                    fillcolor=_PASS_TINT,
+                    line=dict(width=0),
+                    layer='below',
+                )
+            )
+            shapes.append(
+                dict(
+                    type='line',
+                    xref='x',
+                    yref='y domain',
+                    x0=90.0,
+                    x1=90.0,
+                    y0=0.0,
+                    y1=1.0,
+                    line=dict(color=_CRIMSON, width=1.8, dash='solid'),
+                )
+            )
+            thresh_annos.append(
+                dict(
+                    text='<b>90% Target</b>',
+                    xref='x',
+                    yref='y domain',
+                    x=90.0,
+                    y=1.0,
+                    xanchor='center',
+                    yanchor='bottom',
+                    showarrow=False,
+                    font=dict(color=_CRIMSON, size=12, family=_PLOT_FONT),
+                )
+            )
+
+        raw_specs.append(
+            {
+                'stat_key': stat_key,
+                'stat_display': stat_display,
+                'metric_title': metric_title,
+                'df_plot': df_plot,
+                'numeric_stat': numeric_stat,
+                'active_models': active_models,
+                'labels_best': labels_best,
+                'n_stations': n_stations,
+                'order_best_bottom_up': order_best_bottom_up,
+                'order_worst_bottom_up': order_worst_bottom_up,
+                'order_spread_bottom_up': order_spread_bottom_up,
+                'best_btn_label': best_btn_label,
+                'worst_btn_label': worst_btn_label,
+                'x_min': x_min,
+                'x_max': x_max,
+                'x_axis_title': x_axis_title,
+                'hover_val_str': hover_val_str,
+                'shapes': shapes,
+                'thresh_annos': thresh_annos,
+            }
+        )
+
+    if not raw_specs:
+        return None
+
+    show_toggle = len(raw_specs) > 1
+    max_n_stations = max(spec['n_stations'] for spec in raw_specs)
+    max_lbl_len = max(
+        (len(s) for spec in raw_specs for s in spec['labels_best']),
+        default=8,
+    )
+    top_margin = 148 if show_toggle else 116
+    bottom_margin = 72
+    plot_area_h = max(250, 28 * max_n_stations)
+    fig_height = plot_area_h + top_margin + bottom_margin
+    fig_width = 940
+    left_margin = max(115, min(220, 14 + 8 * max_lbl_len))
+    plot_area_w = max(260.0, float(fig_width - left_margin - 255))
+
+    fig = go.Figure()
+    built_specs = []
+    default_y_all = []
+
+    for s_idx, spec in enumerate(raw_specs):
+        stat_key = spec['stat_key']
+        metric_title = spec['metric_title']
+        df_plot = spec['df_plot']
+        numeric_stat = spec['numeric_stat']
+        active_models = spec['active_models']
+        labels_best = spec['labels_best']
+        n_stations = spec['n_stations']
+        order_best = spec['order_best_bottom_up']
+        order_worst = spec['order_worst_bottom_up']
+        order_spread = spec['order_spread_bottom_up']
+        x_min = spec['x_min']
+        x_max = spec['x_max']
+        hover_val_str = spec['hover_val_str']
+        is_initial = s_idx == 0
+
+        min_sep_x = max(1e-9, (x_max - x_min) * (11.0 / plot_area_w))
+        dodge_by_row = []
+        row_points_list = []
+        for row_idx in range(n_stations):
+            pts = []
+            for m in active_models:
+                val = numeric_stat.loc[row_idx, m['key']]
+                if pd.notna(val) and math.isfinite(float(val)):
+                    pts.append((m['key'], float(val)))
+            row_points_list.append(pts)
+            dodge_by_row.append(_compute_cleveland_dodge_offsets(pts, min_sep_x))
+
+        def _build_spread_xy(row_order, r_pts=row_points_list, d_rows=dodge_by_row):
+            pos_map = {r_idx: float(y_i) for y_i, r_idx in enumerate(row_order)}
+            sx = []
+            sy = []
+            for row_idx, pts in enumerate(r_pts):
+                base_y = pos_map[row_idx]
+                if len(pts) >= 2:
+                    vals_only = [v for _, v in pts]
+                    lo_v, hi_v = min(vals_only), max(vals_only)
+                    if hi_v > lo_v:
+                        sx.extend([lo_v, hi_v, None])
+                        sy.extend([base_y, base_y, None])
+                offs = d_rows[row_idx]
+                for m_key, x_v in pts:
+                    dy = offs.get(m_key, 0.0)
+                    if abs(dy) > 1e-6:
+                        sx.extend([x_v, x_v, None])
+                        sy.extend([base_y, round(base_y + dy, 4), None])
+            return sx, sy
+
+        start_trace_idx = len(fig.data)
+        seg_x, seg_y_best = _build_spread_xy(order_best)
+        has_spread_trace = bool(seg_x)
+        if has_spread_trace:
+            fig.add_trace(
+                go.Scatter(
+                    x=seg_x,
+                    y=seg_y_best,
+                    mode='lines',
+                    line=dict(color=_SPREAD_LINE, width=2.2),
+                    name='Model Spread',
+                    legendrank=200,
+                    showlegend=True,
+                    visible=is_initial,
+                    hoverinfo='skip',
+                )
+            )
+            default_y_all.append(seg_y_best)
+
+        pos_best = {r_idx: float(y_i) for y_i, r_idx in enumerate(order_best)}
+        traced_model_rows = []
+
+        for m_idx, m in enumerate(active_models):
+            s_vals = numeric_stat[m['key']]
+            valid_rows = [
+                r_idx
+                for r_idx in range(n_stations)
+                if pd.notna(s_vals.loc[r_idx])
+                and math.isfinite(float(s_vals.loc[r_idx]))
+            ]
+            if not valid_rows:
+                continue
+
+            traced_model_rows.append((m['key'], valid_rows))
+            sub_df = df_plot.loc[valid_rows]
+            x_vals = [float(s_vals.loc[r_idx]) for r_idx in valid_rows]
+            y_vals = [
+                round(pos_best[r_idx] + dodge_by_row[r_idx].get(m['key'], 0.0), 4)
+                for r_idx in valid_rows
+            ]
+            y_labels = sub_df['_label'].tolist()
+
+            depth_col = f"obs_water_depth_{m['key']}"
+            depths = (
+                sub_df[depth_col].fillna('N/A').astype(str).tolist()
+                if depth_col in sub_df.columns
+                else ['N/A'] * len(sub_df)
+            )
+
+            if stat_key == 'rmse':
+                statuses = [
+                    'Pass' if (x1 <= 0 or v <= x1) else 'Fail' for v in x_vals
+                ]
+            elif stat_key == 'bias':
+                statuses = [
+                    'Pass' if (x1 <= 0 or abs(v) <= x1) else 'Fail'
+                    for v in x_vals
+                ]
+            else:
+                statuses = ['Pass' if v >= 90.0 else 'Fail' for v in x_vals]
+
+            dodge_notes = [
+                '<br><i>Vertically dodged (overlapping)</i>'
+                if abs(dodge_by_row[r_idx].get(m['key'], 0.0)) > 1e-4
+                else ''
+                for r_idx in valid_rows
+            ]
+
+            if base_var in ('cu', 'cu_dir'):
+                custom = list(
+                    zip(
+                        y_labels,
+                        [m['label']] * len(y_labels),
+                        depths,
+                        statuses,
+                        dodge_notes,
+                    )
+                )
+                hover_tmpl = (
+                    '<b>Station:</b> %{customdata[0]}<br>'
+                    '<b>Model:</b> %{customdata[1]}<br>'
+                    '<b>Obs depth:</b> %{customdata[2]} m<br>'
+                    f'<b>{metric_title}:</b> {hover_val_str} (%{{customdata[3]}})'
+                    '%{customdata[4]}'
+                    '<extra></extra>'
+                )
+            else:
+                custom = list(
+                    zip(
+                        y_labels,
+                        [m['label']] * len(y_labels),
+                        statuses,
+                        dodge_notes,
+                    )
+                )
+                hover_tmpl = (
+                    '<b>Station:</b> %{customdata[0]}<br>'
+                    '<b>Model:</b> %{customdata[1]}<br>'
+                    f'<b>{metric_title}:</b> {hover_val_str} (%{{customdata[2]}})'
+                    '%{customdata[3]}'
+                    '<extra></extra>'
+                )
+
+            fig.add_trace(
+                go.Scatter(
+                    x=x_vals,
+                    y=y_vals,
+                    mode='markers',
+                    name=m['label'],
+                    legendrank=10 + m_idx,
+                    customdata=custom,
+                    hovertemplate=hover_tmpl,
+                    visible=is_initial,
+                    marker=dict(
+                        symbol=m.get('symbol', 'circle'),
+                        size=12,
+                        color=m['color'],
+                        opacity=0.86,
+                        line=dict(color='white', width=1.5),
+                    ),
+                )
+            )
+            default_y_all.append(y_vals)
+
+        end_trace_idx = len(fig.data)
+        stat_trace_indices = list(range(start_trace_idx, end_trace_idx))
+
+        def _build_stat_trace_ys(
+            row_order,
+            has_sp=has_spread_trace,
+            t_rows=traced_model_rows,
+            d_rows=dodge_by_row,
+            sp_fn=_build_spread_xy,
+        ):
+            pos_map = {r_idx: float(y_i) for y_i, r_idx in enumerate(row_order)}
+            ys = []
+            if has_sp:
+                _, sy = sp_fn(row_order)
+                ys.append(sy)
+            for m_key, v_rows in t_rows:
+                ys.append(
+                    [
+                        round(pos_map[r_idx] + d_rows[r_idx].get(m_key, 0.0), 4)
+                        for r_idx in v_rows
+                    ]
+                )
+            return ys
+
+        tickvals_y = list(range(n_stations))
+        ticktext_best = [labels_best[r_idx] for r_idx in order_best]
+        ticktext_worst = [labels_best[r_idx] for r_idx in order_worst]
+        ticktext_spread = [labels_best[r_idx] for r_idx in order_spread]
+
+        sort_buttons = [
+            dict(
+                label=spec['best_btn_label'],
+                method='update',
+                args=[
+                    {'y': _build_stat_trace_ys(order_best)},
+                    {'yaxis.ticktext': ticktext_best},
+                    stat_trace_indices,
+                ],
+            ),
+            dict(
+                label=spec['worst_btn_label'],
+                method='update',
+                args=[
+                    {'y': _build_stat_trace_ys(order_worst)},
+                    {'yaxis.ticktext': ticktext_worst},
+                    stat_trace_indices,
+                ],
+            ),
+            dict(
+                label='Largest Model Spread',
+                method='update',
+                args=[
+                    {'y': _build_stat_trace_ys(order_spread)},
+                    {'yaxis.ticktext': ticktext_spread},
+                    stat_trace_indices,
+                ],
+            ),
+        ]
+
+        title_text = (
+            f'<span style="font-size:17px;color:{_TEXT_PRIMARY}">'
+            f'<b>NOAA/NOS OFS Skill Comparison — Station {metric_title} Summary</b></span><br>'
+            f'<span style="font-size:14px;color:{_TEXT_SECONDARY}">'
+            f'{display_var} ({cast_title})</span><br>'
+            f'<span style="font-size:12px;color:{_TEXT_MUTED}">'
+            f'{start_str} – {end_str} UTC</span>'
+        )
+
+        built_specs.append(
+            {
+                **spec,
+                'start_trace_idx': start_trace_idx,
+                'end_trace_idx': end_trace_idx,
+                'has_spread_trace': has_spread_trace,
+                'n_legend_items': len(traced_model_rows)
+                + (1 if has_spread_trace else 0),
+                'tickvals_y': tickvals_y,
+                'ticktext_best': ticktext_best,
+                'sort_buttons': sort_buttons,
+                'title_text': title_text,
+            }
+        )
+
+    max_legend_items = max(spec['n_legend_items'] for spec in built_specs)
+    legend_px = 36 + 24 * max_legend_items
+    dropdown_label_y = max(0.18, 1.0 - (legend_px + 22.0) / plot_area_h)
+    dropdown_menu_y = max(0.12, dropdown_label_y - (5.0 / plot_area_h))
+
+    sort_label_anno = dict(
+        text='<b>Sort stations</b>',
+        xref='paper',
+        yref='paper',
+        x=1.03,
+        y=dropdown_label_y,
+        xanchor='left',
+        yanchor='bottom',
+        showarrow=False,
+        font=dict(family=_PLOT_FONT, size=12, color=_TEXT_SECONDARY),
+    )
+
+    for spec in built_specs:
+        spec['annotations'] = list(spec['thresh_annos']) + [sort_label_anno]
+
+    total_traces = len(fig.data)
+    sort_menus = [
+        dict(
+            type='dropdown',
+            direction='down',
+            active=0,
+            visible=(s_idx == 0),
+            x=1.03,
+            xanchor='left',
+            y=dropdown_menu_y,
+            yanchor='top',
+            pad=dict(t=4, b=4, l=6, r=6),
+            buttons=spec['sort_buttons'],
+            font=dict(size=12, color=_TEXT_SECONDARY, family=_PLOT_FONT),
+            bgcolor=_PANEL_BG,
+            bordercolor=_PANEL_BORDER,
+            borderwidth=1,
+        )
+        for s_idx, spec in enumerate(built_specs)
+    ]
+
+    if show_toggle:
+        stat_buttons = []
+        for s_idx, spec in enumerate(built_specs):
+            vis = [
+                spec['start_trace_idx'] <= idx < spec['end_trace_idx']
+                for idx in range(total_traces)
+            ]
+            layout_patch = {
+                'title.text': spec['title_text'],
+                'xaxis.title.text': spec['x_axis_title'],
+                'xaxis.range': [spec['x_min'], spec['x_max']],
+                'xaxis.autorange': False,
+                'yaxis.tickvals': spec['tickvals_y'],
+                'yaxis.ticktext': spec['ticktext_best'],
+                'yaxis.range': [-0.65, spec['n_stations'] - 0.35],
+                'shapes': spec['shapes'],
+                'annotations': spec['annotations'],
+            }
+            for other_i in range(len(built_specs)):
+                layout_patch[f'updatemenus[{1 + other_i}].visible'] = (
+                    other_i == s_idx
+                )
+                layout_patch[f'updatemenus[{1 + other_i}].active'] = 0
+
+            stat_buttons.append(
+                dict(
+                    label=spec['stat_display'],
+                    method='update',
+                    args=[{'visible': vis, 'y': default_y_all}, layout_patch],
+                )
+            )
+
+        stat_menu_y = 1.0 + (34.0 / plot_area_h)
+        stat_menu = dict(
+            type='buttons',
+            direction='right',
+            active=0,
+            showactive=True,
+            x=0.0,
+            xanchor='left',
+            y=stat_menu_y,
+            yanchor='bottom',
+            pad=dict(t=4, b=4, l=6, r=6),
+            buttons=stat_buttons,
+            font=dict(size=12, color=_TEXT_PRIMARY, family=_PLOT_FONT),
+            bgcolor=_PANEL_BG,
+            bordercolor=_PANEL_BORDER,
+            borderwidth=1,
+        )
+        updatemenus = [stat_menu, *sort_menus]
+    else:
+        updatemenus = sort_menus
+
+    init_spec = built_specs[0]
+    fig.update_layout(
+        title=dict(
+            text=init_spec['title_text'],
+            font=dict(size=17, color=_TEXT_PRIMARY, family=_PLOT_FONT),
+            y=1.0,
+            yref='container',
+            x=0.0,
+            xref='paper',
+            xanchor='left',
+            yanchor='top',
+            pad=dict(t=22),
+        ),
+        shapes=init_spec['shapes'],
+        annotations=init_spec['annotations'],
+        font=dict(family=_PLOT_FONT, color=_TEXT_SECONDARY),
+        paper_bgcolor='white',
+        plot_bgcolor='white',
+        template='plotly_white',
+        hovermode='closest',
+        hoverlabel=dict(
+            bgcolor='white',
+            bordercolor=_PANEL_BORDER,
+            font=dict(family=_PLOT_FONT, size=13, color=_TEXT_PRIMARY),
+        ),
+        legend=dict(
+            title=dict(
+                text='<b>Models</b>',
+                font=dict(size=12, color=_TEXT_PRIMARY, family=_PLOT_FONT),
+            ),
+            orientation='v',
+            yanchor='top',
+            y=1.0,
+            xanchor='left',
+            x=1.03,
+            tracegroupgap=2,
+            itemsizing='constant',
+            bgcolor=_PANEL_BG,
+            borderwidth=0,
+            font=dict(size=12, color=_TEXT_SECONDARY, family=_PLOT_FONT),
+            itemclick='toggle',
+            itemdoubleclick=False,
+        ),
+        updatemenus=updatemenus,
+        margin=dict(l=left_margin, r=255, t=top_margin, b=bottom_margin),
+        height=fig_height,
+        width=fig_width,
+    )
+    fig.update_xaxes(
+        title_text=init_spec['x_axis_title'],
+        range=[init_spec['x_min'], init_spec['x_max']],
+        title_font=dict(family=_PLOT_FONT, color=_TEXT_PRIMARY, size=15),
+        title_standoff=10,
+        mirror=False,
+        ticks='outside',
+        ticklen=5,
+        tickcolor=_AXIS_LINE,
+        showline=True,
+        linecolor=_AXIS_LINE,
+        linewidth=1.2,
+        showgrid=True,
+        gridcolor=_GRID_LINE,
+        zeroline=False,
+        tickfont=dict(family=_PLOT_FONT, color=_TEXT_SECONDARY, size=12),
+    )
+    fig.update_yaxes(
+        title_text='Station',
+        type='linear',
+        tickmode='array',
+        tickvals=init_spec['tickvals_y'],
+        ticktext=init_spec['ticktext_best'],
+        range=[-0.65, init_spec['n_stations'] - 0.35],
+        title_font=dict(family=_PLOT_FONT, color=_TEXT_PRIMARY, size=15),
+        title_standoff=10,
+        mirror=False,
+        ticks='outside',
+        ticklen=6,
+        tickcolor='rgba(0, 0, 0, 0)',
+        showline=False,
+        showgrid=True,
+        gridcolor='rgba(203, 213, 225, 0.7)',
+        gridwidth=1,
+        griddash='dot',
+        tickfont=dict(family=_PLOT_FONT, color=_TEXT_SECONDARY, size=12),
+    )
+    return fig
+
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+def _write_combined_cleveland_summary_dotplot(
+    bar_data,
+    models,
+    stats_to_plot,
+    var_name,
+    base_var,
+    display_var,
+    cast_title,
+    cast_file,
+    file_var,
+    comp_prefix,
+    start_str,
+    end_str,
+    x1,
+    vis_dir,
+    logger,
+):
+    """Write combined RMSE/Bias/Central Frequency Cleveland dot summary HTML."""
+    fig = _build_combined_cleveland_summary_dotplot_figure(
+        bar_data,
+        models,
+        stats_to_plot,
+        var_name,
+        base_var,
+        display_var,
+        cast_title,
+        start_str,
+        end_str,
+        x1,
+        logger,
+    )
+    if fig is None:
+        return None
+
+    filename = f'{comp_prefix}_{file_var}_{cast_file}_summary_dotplot.html'
+    out_path = os.path.join(vis_dir, filename)
+    _write_figure_html(fig, out_path)
+    logger.info('Wrote combined Cleveland dot summary HTML: %s', out_path)
+    return out_path
 
 
 def _extract_stat_unit(var_name, base_var, logger):
@@ -4200,7 +5452,7 @@ def _format_map_models_title(active_models):
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
-def _build_and_write_master_comparison_map(
+def _build_and_write_main_comparison_map(
     var_bundles,
     models,
     stats_to_plot,
@@ -4783,13 +6035,13 @@ def _build_and_write_master_comparison_map(
 
     out_file_map = os.path.join(
         maps_dir,
-        f'{comp_prefix}_{cast_file}_master_map.html',
+        f'{comp_prefix}_{cast_file}_main_map.html',
     )
     page_title = f'{plain_models_hdr} ({cast_title})'
     _write_interactive_comparison_map_html(
         fig_map, out_file_map, payload, page_title
     )
-    logger.info('Wrote interactive master comparison map HTML: %s', out_file_map)
+    logger.info('Wrote interactive main comparison map HTML: %s', out_file_map)
     return out_file_map
 
 
@@ -5066,9 +6318,10 @@ def generate_stat_comparisons(
                 file_var = var.replace(' ', '_').lower()
                 x1 = fetch_error_range(base_var, home_path, logger)
 
-                _write_rmse_summary_dotplot(
+                _write_combined_cleveland_summary_dotplot(
                     bar_var_data,
                     var_models,
+                    stats_to_plot,
                     var,
                     base_var,
                     display_var,
@@ -5079,21 +6332,6 @@ def generate_stat_comparisons(
                     start_str,
                     end_str,
                     x1,
-                    summary_dir,
-                    logger,
-                )
-                _write_central_freq_summary_dotplot(
-                    bar_var_data,
-                    var_models,
-                    var,
-                    base_var,
-                    display_var,
-                    cast_title,
-                    cast_file,
-                    file_var,
-                    comp_prefix,
-                    start_str,
-                    end_str,
                     summary_dir,
                     logger,
                 )
@@ -5299,25 +6537,23 @@ def generate_stat_comparisons(
                         )
                         _write_figure_html(fig_bar, out_file_cat)
 
-                    # Option A 1-to-1 Scatter Plot (single panel for N=2; subplot grid for N=3,4)
-                    fig_stat_scat = _build_pairwise_scatter_figure(
-                        var_data,
-                        var_models,
-                        stat_key,
-                        stat_display,
-                        display_var,
-                        cast_title,
-                        start_str,
-                        end_str,
-                        x1,
+                # Combined 1-to-1 Scatter Plot with RMSE/Bias/Central Frequency toggle
+                fig_stat_scat = _build_combined_pairwise_scatter_figure(
+                    var_data,
+                    var_models,
+                    stats_to_plot,
+                    display_var,
+                    cast_title,
+                    start_str,
+                    end_str,
+                    x1,
+                )
+                if fig_stat_scat is not None:
+                    out_file_scat = os.path.join(
+                        scatter_dir,
+                        f'{comp_prefix}_{file_var}_{cast_file}_scatter.html',
                     )
-                    if fig_stat_scat is not None:
-                        out_file_scat = os.path.join(
-                            scatter_dir,
-                            f'{comp_prefix}_{file_var}_{cast_file}_'
-                            f'{stat_key}_scatter.html',
-                        )
-                        _write_figure_html(fig_stat_scat, out_file_scat)
+                    _write_figure_html(fig_stat_scat, out_file_scat)
 
                 if var in map_vars_set:
                     map_bundles_by_cast[cast].append(
@@ -5337,7 +6573,7 @@ def generate_stat_comparisons(
             bundles = map_bundles_by_cast.get(cast) or []
             if not bundles:
                 continue
-            _build_and_write_master_comparison_map(
+            _build_and_write_main_comparison_map(
                 bundles,
                 models,
                 stats_to_plot,
@@ -6593,8 +7829,8 @@ if __name__ == '__main__':
         '--make_bar_plots',
         action='store_true',
         help='Also generate station-by-station grouped vertical bar plots for '
-        'each statistic (off by default; horizontal Cleveland dot plots for '
-        'RMSE and Central Frequency and 1:1 scatter plots are always generated).',
+        'each statistic (off by default; combined RMSE/Bias/Central Frequency '
+        'horizontal Cleveland dot plots and 1:1 scatter plots are always generated).',
     )
     parser.add_argument(
         '-skip',
