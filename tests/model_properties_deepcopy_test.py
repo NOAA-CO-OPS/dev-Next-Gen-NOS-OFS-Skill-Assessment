@@ -74,3 +74,25 @@ def test_deepcopy_inside_container():
 
     assert not hasattr(clone_holder['prop'], '_cached_model')
     assert clone_holder['prop'].ofs == 'necofs'
+
+def test_horizon_accumulator_declared_on_init():
+    """Fresh ModelProperties declares _horizon_accumulator as None."""
+    prop = ModelProperties()
+    assert hasattr(prop, '_horizon_accumulator')
+    assert prop._horizon_accumulator is None
+
+
+def test_deepcopy_skips_horizon_accumulator():
+    """deepcopy skips _horizon_accumulator so parallel_variables can re-share it."""
+    prop = _make_prop()
+    prop._horizon_accumulator = {
+        '8571421_wl.csv': [('20260216_t00z_forecast', _ExpensiveToCopy())],
+    }
+
+    clone = copy.deepcopy(prop)
+
+    assert not hasattr(clone, '_horizon_accumulator')
+    assert getattr(clone, '_horizon_accumulator', None) is None
+    # Original accumulator is preserved and can be re-shared onto worker clones.
+    clone._horizon_accumulator = prop._horizon_accumulator
+    assert clone._horizon_accumulator is prop._horizon_accumulator
