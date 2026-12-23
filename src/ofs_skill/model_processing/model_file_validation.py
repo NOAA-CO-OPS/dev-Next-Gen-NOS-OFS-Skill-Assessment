@@ -150,17 +150,17 @@ def _static_fingerprints(nc: netCDF4.Dataset,
             payload = np.asarray(var[:]).tobytes()
         except Exception:  # noqa: BLE001 - unreadable static var:
             continue       # other checks decide the file's fate
-        out[name] = hashlib.md5(payload).hexdigest()
+        out[name] = hashlib.sha256(payload).hexdigest()
     return out
 
 
 def _combined_fingerprint(per_var: dict[str, str]) -> str:
     """Collapse per-variable hashes into one batch-group key."""
-    md5 = hashlib.md5()
+    hasher = hashlib.sha256()
     for name in sorted(per_var):
-        md5.update(name.encode())
-        md5.update(per_var[name].encode())
-    return md5.hexdigest()
+        hasher.update(name.encode())
+        hasher.update(per_var[name].encode())
+    return hasher.hexdigest()
 
 
 def _check_file(

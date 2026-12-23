@@ -240,6 +240,16 @@ def test_static_metadata_no_majority_warns_but_keeps(tmp_path, caplog):
     assert any('no clear majority' in r.message for r in caplog.records)
 
 
+def test_station_files_without_static_variables(tmp_path):
+    # With only time-dependent data the batch still needs a group key.
+    ds = _stations_ds()[['zeta']]
+    files = [_write_nc3(tmp_path, f'f{i}.nc', ds=ds) for i in range(2)]
+    valid, dropped, _ = validate_model_files(
+        files, 'netcdf4', 'time', 'stations', LOG)
+    assert valid == files
+    assert dropped == []
+
+
 def test_static_metadata_not_checked_for_fields(tmp_path):
     # Fields batches are combined differently; the fingerprint check
     # only applies to stations files.
