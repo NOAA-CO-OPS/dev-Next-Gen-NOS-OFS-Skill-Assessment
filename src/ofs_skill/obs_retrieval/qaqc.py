@@ -47,6 +47,75 @@ _STAGE2B_TESTS = frozenset({'rate_of_change_test', 'flat_line_test', 'attenuated
 _FRESHWATER_SALINITY_PSU = 0.5
 _SLACK_CURRENT_MPS = 0.001
 
+ALL_QAQC_PROVIDERS: tuple[str, ...] = ('co-ops', 'ndbc', 'usgs', 'chs')
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    'co-ops': 'co-ops',
+    'coops': 'co-ops',
+    'co_ops': 'co-ops',
+    'tc': 'co-ops',
+    'tac': 'co-ops',
+    't&c': 'co-ops',
+    'tandc': 'co-ops',
+    'ndbc': 'ndbc',
+    'usgs': 'usgs',
+    'chs': 'chs',
+}
+
+
+def normalize_qaqc_providers(
+    raw_value: str | list[str] | tuple[str, ...] | set[str] | None,
+) -> tuple[str, ...]:
+    """Normalize a comma/semicolon-separated or iterable provider spec into a canonical tuple."""
+    if raw_value is None:
+        return ALL_QAQC_PROVIDERS
+    if isinstance(raw_value, list | tuple | set):
+        tokens = [
+            tok.strip().lower()
+            for part in raw_value
+            for tok in str(part).replace(';', ',').split(',')
+        ]
+    else:
+        tokens = [
+            tok.strip().lower()
+            for tok in str(raw_value).replace(';', ',').split(',')
+        ]
+    tokens = [t for t in tokens if t]
+    if not tokens or 'all' in tokens or '*' in tokens:
+        return ALL_QAQC_PROVIDERS
+    if tokens == ['none']:
+        return ()
+
+    canonical: set[str] = set()
+    for tok in tokens:
+        mapped = _PROVIDER_ALIASES.get(tok)
+        if mapped is None:
+            valid = ', '.join((*ALL_QAQC_PROVIDERS, 'all'))
+            raise ValueError(
+                f"Unknown QA/QC station provider '{tok}'. Valid options: {valid}"
+            )
+        canonical.add(mapped)
+    return tuple(p for p in ALL_QAQC_PROVIDERS if p in canonical)
+
+
+def is_provider_qaqc_enabled(
+    source: str | None,
+    qaqc_cfg: dict[str, Any] | None,
+) -> bool:
+    """Return True when QA/QC is enabled globally and for ``source``'s provider."""
+    if not qaqc_cfg or not qaqc_cfg.get('qaqc_enabled', False):
+        return False
+    allowed = normalize_qaqc_providers(qaqc_cfg.get('qaqc_providers'))
+    if not allowed:
+        return False
+    if set(allowed) == set(ALL_QAQC_PROVIDERS):
+        return True
+    if not source:
+        return False
+    raw_src = str(source).strip().lower()
+    canon_source = _PROVIDER_ALIASES.get(raw_src, raw_src)
+    return canon_source in allowed
+
 _FLAG_LABELS: dict[int, str] = {
     1: 'GOOD',
     2: 'UNKNOWN',
@@ -415,6 +484,17 @@ def add_qaqc_cli_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        '--qaqc-providers',
+        dest='qaqc_providers',
+        required=False,
+        default=None,
+        help=(
+            'Comma-separated station providers to apply QARTOD QA/QC to '
+            "(options: co-ops, ndbc, usgs, chs, or all; e.g. '--qaqc-providers ndbc'). "
+            'Stations from non-selected providers are retrieved without QARTOD filtering.'
+        ),
+    )
+    parser.add_argument(
         '--qaqc-reject-suspect',
         dest='qaqc_reject_suspect',
         action='store_true',
@@ -456,6 +536,12 @@ def apply_qaqc_cli_args(prop: Any, run_args: Any) -> None:
         prop.qaqc = None
 
     prop.qaqc_config = getattr(run_args, 'qaqc_config', None)
+    raw_providers = getattr(run_args, 'qaqc_providers', None)
+    prop.qaqc_providers = (
+        ','.join(normalize_qaqc_providers(raw_providers))
+        if raw_providers is not None
+        else None
+    )
     prop.qaqc_reject_suspect = (
         True if getattr(run_args, 'qaqc_reject_suspect', False) else None
     )
@@ -488,6 +574,7 @@ def get_qaqc_config(
     defaults: dict[str, Any] = {
         'qaqc_enabled': False,
         'qaqc_config_file': str(_resolve_qaqc_yaml_path('conf/qartod_qc.yml', base_path)),
+        'qaqc_providers': ','.join(ALL_QAQC_PROVIDERS),
         'qaqc_reject_suspect': False,
         'qaqc_failed_action': 'drop',
         'qaqc_max_gap_sec': 3600.0,
@@ -537,6 +624,10 @@ def get_qaqc_config(
     if yaml_raw:
         result['qaqc_config_file'] = str(_resolve_qaqc_yaml_path(yaml_raw, base_path))
 
+    providers_raw = raw.get('qaqc_providers')
+    if providers_raw is not None and providers_raw.strip():
+        result['qaqc_providers'] = ','.join(normalize_qaqc_providers(providers_raw))
+
     return result
 
 
@@ -559,6 +650,7 @@ def resolve_qaqc_config(
 
     cli_qaqc = getattr(prop, 'qaqc', None)
     cli_qaqc_config = getattr(prop, 'qaqc_config', None)
+    cli_qaqc_providers = getattr(prop, 'qaqc_providers', None)
     cli_reject_suspect = getattr(prop, 'qaqc_reject_suspect', None)
     cli_write_audit = getattr(prop, 'qaqc_write_audit', None)
     cli_write_summary = getattr(prop, 'qaqc_write_summary', None)
@@ -570,8 +662,21 @@ def resolve_qaqc_config(
         if cli_qaqc is None:
             cfg['qaqc_enabled'] = True
 
+    if cli_qaqc_providers is not None:
+        cfg['qaqc_providers'] = ','.join(normalize_qaqc_providers(cli_qaqc_providers))
+    else:
+        cfg['qaqc_providers'] = ','.join(
+            normalize_qaqc_providers(cfg.get('qaqc_providers'))
+        )
+
     if cli_qaqc is not None:
         cfg['qaqc_enabled'] = bool(cli_qaqc)
+
+    if cli_qaqc_providers is not None and not cfg['qaqc_enabled'] and logger is not None:
+        logger.warning(
+            '--qaqc-providers was set, but QA/QC is disabled; '
+            'pass -qc/--qaqc to enable observation QA/QC.'
+        )
 
     if cli_reject_suspect is not None:
         cfg['qaqc_reject_suspect'] = bool(cli_reject_suspect)
@@ -595,23 +700,35 @@ def resolve_qaqc_config(
     return cfg
 
 
-def qaqc_signature_extra(prop: Any) -> dict[str, Any]:
+def qaqc_signature_extra(
+    prop: Any,
+    *,
+    source: str | None = None,
+) -> dict[str, Any]:
     """Return ``extra`` keys for ``cache_manifest.run_signature`` on ``.obs``/``.int``.
 
-    Returns ``{}`` when QA/QC is disabled (default) so pre-existing cached
-    artifacts remain valid, and returns the active data-affecting QA/QC
-    parameters (including ``qaqc_config_file`` mtime/size) when enabled.
+    Returns ``{}`` when QA/QC is disabled globally or when ``source`` is
+    provided and excluded by ``qaqc_providers`` (so non-QA/QC providers keep
+    their standard unfiltered cache signature and avoid unnecessary re-fetches).
     """
     cfg = resolve_qaqc_config(prop)
     if not cfg['qaqc_enabled']:
         return {}
-    return {
+    if source is not None and not is_provider_qaqc_enabled(source, cfg):
+        return {}
+    providers = normalize_qaqc_providers(cfg.get('qaqc_providers'))
+    if not providers:
+        return {}
+    sig: dict[str, Any] = {
         'qaqc_enabled': 'true',
         'qaqc_reject_suspect': str(cfg['qaqc_reject_suspect']).lower(),
         'qaqc_failed_action': cfg['qaqc_failed_action'],
         'qaqc_max_gap_sec': str(cfg['qaqc_max_gap_sec']),
         'qaqc_config_file': cfg['qaqc_config_file'],
     }
+    if source is None and set(providers) != set(ALL_QAQC_PROVIDERS):
+        sig['qaqc_providers'] = ','.join(providers)
+    return sig
 
 
 def _load_yaml_cached(yaml_path: Path, loader_fn: Any) -> dict[str, Any]:
@@ -870,7 +987,7 @@ def apply_qartod_qc(
 
     if qaqc_cfg is None:
         qaqc_cfg = get_qaqc_config(logger=logger, config_file=config_file, base_path=base_path)
-    if not qaqc_cfg.get('qaqc_enabled', False):
+    if not is_provider_qaqc_enabled(source or None, qaqc_cfg):
         return timeseries
 
     try:

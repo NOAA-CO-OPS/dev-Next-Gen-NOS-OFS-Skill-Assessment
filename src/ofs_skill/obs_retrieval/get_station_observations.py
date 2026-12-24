@@ -114,6 +114,7 @@ from ofs_skill.obs_retrieval.qaqc import (
     QartodReportCollector,
     _sentinel_audit_rows,
     apply_qartod_qc,
+    is_provider_qaqc_enabled,
     qaqc_signature_extra,
     resolve_qaqc_config,
     strip_fill_sentinels_with_audit,
@@ -374,10 +375,10 @@ def _format_timeseries(
 ):
     """Dispatch timeseries formatting based on variable type.
 
-    When ``qaqc_cfg['qaqc_enabled']`` is True, filters observations through
+    When QA/QC is enabled for ``source``, filters observations through
     ``ioos_qc`` QARTOD tests prior to fixed-width ``.obs`` formatting.
     """
-    if qaqc_cfg and qaqc_cfg.get('qaqc_enabled'):
+    if is_provider_qaqc_enabled(source, qaqc_cfg):
         timeseries = apply_qartod_qc(
             timeseries,
             variable,
@@ -400,8 +401,8 @@ def _format_timeseries(
 def _prep_retrieved_timeseries(
     timeseries, variable, station_id, source, ofs, qaqc_cfg, report_collector,
 ):
-    """Strip raw fill sentinels when QA/QC is active, else drop NaN OBS."""
-    if qaqc_cfg and qaqc_cfg.get('qaqc_enabled'):
+    """Strip raw fill sentinels when QA/QC is active for ``source``, else drop NaN OBS."""
+    if is_provider_qaqc_enabled(source, qaqc_cfg):
         cleaned, sentinel_df = strip_fill_sentinels_with_audit(timeseries, variable)
         if cleaned is None or cleaned.empty:
             if report_collector is not None and not sentinel_df.empty:
@@ -1176,7 +1177,7 @@ def _process_variable_obs(
                     # is deleted and re-fetched (issue: stale cache reuse).
                     obs_signature = cache_manifest.run_signature(
                         prop, variable=variable,
-                        extra=qaqc_signature_extra(prop))
+                        extra=qaqc_signature_extra(prop, source=station_info[3]))
                     tail_start = (continuation or {}).get(
                         os.path.normpath(obs_path))
                     if tail_start is not None:
@@ -1325,9 +1326,10 @@ def get_station_observations(prop, logger, continuation=None):
             logger.error('QARTOD YAML config file not found: %s. Abort!', yaml_file)
             sys.exit(-1)
         logger.info(
-            'QARTOD observation QA/QC ENABLED (config=%s, reject_suspect=%s, '
-            'action=%s, summary_csv=%s, audit_csv=%s)',
+            'QARTOD observation QA/QC ENABLED (config=%s, providers=%s, '
+            'reject_suspect=%s, action=%s, summary_csv=%s, audit_csv=%s)',
             yaml_file,
+            qaqc_cfg.get('qaqc_providers', 'co-ops,ndbc,usgs,chs'),
             qaqc_cfg['qaqc_reject_suspect'],
             qaqc_cfg['qaqc_failed_action'],
             qaqc_cfg['qaqc_write_summary'],

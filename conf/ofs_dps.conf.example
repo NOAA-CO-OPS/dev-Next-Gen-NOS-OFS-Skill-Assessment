@@ -326,11 +326,12 @@ keep_stale_artifacts=False
 # Disabled by default. Enable globally here (qaqc_enabled=True) or per
 # run on the CLI with -qc / --qaqc (or override with --no-qaqc).
 # -----------------------------------------------------------------------
-qaqc_enabled=False
-qaqc_config_file=conf/qartod_qc.yml
-qaqc_reject_suspect=False
-qaqc_failed_action=drop
-qaqc_max_gap_sec=3600
+qaqc_enabled = False
+qaqc_config_file = conf/qartod_qc.yml
+qaqc_providers = co-ops,ndbc,usgs,chs
+qaqc_reject_suspect = False
+qaqc_failed_action = drop
+qaqc_max_gap_sec = 3600
 
 # Write a per-run station-level QARTOD summary CSV to control_files/
 # (qartod_summary_{ofs}.csv) whenever QA/QC is enabled.
