@@ -97,7 +97,11 @@ from ofs_skill.obs_retrieval.inventory_chs_station import inventory_chs_station
 from ofs_skill.obs_retrieval.inventory_ndbc_station import inventory_ndbc_station
 from ofs_skill.obs_retrieval.inventory_t_c_station import inventory_t_c_station
 from ofs_skill.obs_retrieval.inventory_usgs_station import inventory_usgs_station
-from ofs_skill.obs_retrieval.ofs_geometry import ofs_geometry
+from ofs_skill.obs_retrieval.ofs_geometry import (
+    ofs_geometry,
+    stations_within_extent,
+    to_extent_longitudes,
+)
 
 
 def parameter_validation(argu_list, logger):
@@ -180,7 +184,8 @@ def retrieving_inventories(geo, start_date, end_date, ofs, stationowner,
             )
             argu_list = (lat1, lat2, lon1, lon2)
             usgs_future = executor.submit(
-                inventory_usgs_station, argu_list, start_date, end_date, logger
+                inventory_usgs_station, argu_list, start_date, end_date, logger,
+                ofs_mask=geo[0]
             )
         if 'chs' in stationowner:
             logger.info(
@@ -301,12 +306,13 @@ def get_inventory_datasets(geo, t_c, usgs, ndbc, chs, logger):
 
     logger.info('Starting OFS boundary filter.')
     ofs_polygon = Polygon(geo[0])
-    ofs_polygon_buffered = ofs_polygon.buffer(0.04)
-
+    extent_lons = to_extent_longitudes(
+        dataset_final['X'], ofs_polygon.bounds[2])
     points = gpd.GeoSeries(
-        [Point(x, y) for x, y in zip(dataset_final['X'], dataset_final['Y'])]
+        [Point(x, y) for x, y in zip(extent_lons, dataset_final['Y'])]
     )
-    mask = points.within(ofs_polygon_buffered)
+    mask = stations_within_extent(
+        dataset_final['X'], dataset_final['Y'], geo[0])
 
     # Log stations outside the boundary
     for idx in dataset_final.index[~mask]:

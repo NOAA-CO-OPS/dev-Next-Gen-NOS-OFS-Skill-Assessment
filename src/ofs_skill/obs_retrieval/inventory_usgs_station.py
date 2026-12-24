@@ -13,6 +13,11 @@ from logging import Logger
 import pandas as pd
 from searvey.usgs import get_station_parameter_availability, get_usgs_stations
 
+from ofs_skill.obs_retrieval.ofs_geometry import (
+    split_longitude_bounds,
+    stations_within_extent,
+)
+
 # Environment variable for USGS API key (same as searvey uses)
 _USGS_API_KEY_ENV = 'API_USGS_PAT'  # pragma: allowlist secret
 
@@ -74,7 +79,8 @@ def inventory_usgs_station(
     argu_list: list[float],
     start_date: str,
     end_date: str,
-    logger: Logger
+    logger: Logger,
+    ofs_mask: list[tuple[float, float]] | None = None,
 ) -> pd.DataFrame:
     """
     Create inventory of USGS stations within geographic bounds.
@@ -82,6 +88,17 @@ def inventory_usgs_station(
     Uses searvey's ``get_usgs_stations(bbox=...)`` direct API query for
     fast station discovery, then checks parameter availability to set
     accurate variable flags.
+
+    Args:
+        argu_list: Extent bounds (min lat, max lat, min lon, max lon). The
+            maximum longitude is above 180 if the extent crosses the date
+            line.
+        start_date: Unused, see Note.
+        end_date: Unused, see Note.
+        logger: Logger instance.
+        ofs_mask: Extent polygon from ofs_geometry. If given, stations
+            outside it are dropped before the parameter availability check,
+            which costs one API request per 80 stations.
 
     Note:
         start_date and end_date are accepted for API compatibility with
@@ -103,9 +120,11 @@ def inventory_usgs_station(
     logger.info('Calling USGS Water Data API for inventory...')
 
     try:
-        stations = get_usgs_stations(
-            bbox=[lon_1, lat_1, lon_2, lat_2],
-        )
+        # One request per side of the date line; a single request otherwise.
+        stations = pd.concat([
+            get_usgs_stations(bbox=[lon_min, lat_1, lon_max, lat_2])
+            for lon_min, lon_max in split_longitude_bounds(lon_1, lon_2)
+        ], ignore_index=True)
     except Exception as ex:
         logger.error('USGS station discovery failed: %s', str(ex))
         return empty_df
@@ -128,6 +147,16 @@ def inventory_usgs_station(
     if stations.empty:
         logger.warning('No water-related USGS stations found.')
         return empty_df
+
+    if ofs_mask is not None:
+        stations = stations[stations_within_extent(
+            pd.to_numeric(stations['dec_long_va']),
+            pd.to_numeric(stations['dec_lat_va']),
+            ofs_mask,
+        )]
+        logger.info('%d of these are inside the OFS extent', len(stations))
+        if stations.empty:
+            return empty_df
 
     # searvey normalizes site_no, station_nm, and geometry (dec_long_va,
     # dec_lat_va) from the raw waterdata API response.
