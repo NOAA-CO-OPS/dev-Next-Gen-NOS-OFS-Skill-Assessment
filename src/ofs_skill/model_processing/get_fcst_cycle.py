@@ -224,6 +224,50 @@ def get_fcst_hours(ofs):
     return fcstlength, fcstcycles
 
 
+def nowcast_period_hours(ofs):
+    """
+    Length in hours of the nowcast segment of one cycle of an OFS.
+
+    Each cycle's nowcast covers the time since the previous cycle, so this
+    is 24 divided by the number of daily forecast cycles from
+    :func:`get_fcst_hours`.
+
+    Parameters
+    ----------
+    ofs : str
+        OFS model name (e.g., 'cbofs', 'wcofs').
+
+    Returns
+    -------
+    int
+        Nowcast length in hours: 6 for four daily cycles, 24 for one.
+    """
+    _, fcstcycles = get_fcst_hours(ofs)
+    return int(24 / len(fcstcycles))
+
+
+def forecast_b_max_lead_hours(ofs):
+    """
+    Longest forecast lead, in hours, that forecast_b fields files use.
+
+    forecast_b stitches the first hours of consecutive forecast cycles:
+    leads f001-f006, or f001-f024 for WCOFS, which runs once a day.
+
+    Parameters
+    ----------
+    ofs : str
+        OFS model name (e.g., 'cbofs', 'wcofs').
+
+    Returns
+    -------
+    int
+        24 for WCOFS, otherwise 6.
+    """
+    if ofs == 'wcofs':
+        return 24
+    return 6
+
+
 def get_fcst_dates(prop, logger):
     """
     Assign forecast cycle and compute end date for forecast runs.

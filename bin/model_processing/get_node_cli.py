@@ -35,6 +35,9 @@ def _run_pipeline(run_args):
     prop1.ofsfiletype = getattr(run_args, 'OFS_Filetype', None) or getattr(
         run_args, 'FileType', 'stations')
     prop1.horizonskill = getattr(run_args, 'Horizon_Skill', False)
+    # getattr: the model GUI builds its own params object.
+    prop1.ignore_model_config_change_dates = getattr(
+        run_args, 'Ignore_Model_Config_Change_Dates', False)
 
     forecast_hr = getattr(run_args, 'Forecast_Hr', -999)
     prop1.forecast_hr = str(forecast_hr) if forecast_hr != -999 else '00hr'
@@ -127,6 +130,14 @@ def main(argv=None):
         action='store_true',
         help='Input custom coordinates for model time series extraction? '
         'True or False (boolean)')
+    parser.add_argument(
+        '-icc',
+        '--Ignore_Model_Config_Change_Dates',
+        action='store_true',
+        help='Do not stop the run when the assessment window spans a model '
+        'configuration change listed in conf/model_config_changes.csv; the '
+        'changes are still logged as warnings. Required for hindcast runs '
+        '(e.g. all LOOFS2 runs), which the check does not yet support.')
     parser.add_argument(
         '-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')
