@@ -15,6 +15,7 @@ from logging import Logger
 import pandas as pd
 
 from ofs_skill.obs_retrieval import utils
+from ofs_skill.obs_retrieval.ofs_geometry import to_extent_longitudes
 
 
 def get_inventory(
@@ -78,7 +79,8 @@ def inventory_t_c_station(
         lat_1: Minimum latitude
         lat_2: Maximum latitude
         lon_1: Minimum longitude
-        lon_2: Maximum longitude
+        lon_2: Maximum longitude (above 180 if the extent crosses the
+            date line)
         logger: Logger instance for logging messages
 
     Returns:
@@ -124,7 +126,8 @@ def inventory_t_c_station(
         if inventory is not None:
             for i in range(0, len(inventory['stations'])):
                 station = inventory['stations'][i]
-                if (lon_1 < station['lng'] < lon_2) & (
+                lng = float(to_extent_longitudes(station['lng'], lon_2))
+                if (lon_1 < lng < lon_2) & (
                     lat_1 < station['lat'] < lat_2
                 ):
                     station_id = station['id']

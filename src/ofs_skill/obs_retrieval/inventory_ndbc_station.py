@@ -16,6 +16,7 @@ from logging import Logger
 import pandas as pd
 
 from ofs_skill.obs_retrieval import utils
+from ofs_skill.obs_retrieval.ofs_geometry import to_extent_longitudes
 
 # URL path for active stations (relative to ndbc_noaa_url)
 _ACTIVE_STATIONS_PATH = 'activestations.xml'
@@ -39,7 +40,8 @@ def inventory_ndbc_station(
         lat1: Minimum latitude
         lat2: Maximum latitude
         lon1: Minimum longitude
-        lon2: Maximum longitude
+        lon2: Maximum longitude (above 180 if the extent crosses the
+            date line)
         logger: Logger instance for logging messages
 
     Returns:
@@ -98,7 +100,8 @@ def inventory_ndbc_station(
             continue
 
         # Filter to bounding box
-        if not (lat1 <= lat <= lat2 and lon1 <= lon <= lon2):
+        extent_lon = float(to_extent_longitudes(lon, lon2))
+        if not (lat1 <= lat <= lat2 and lon1 <= extent_lon <= lon2):
             continue
 
         met = station.get('met', 'n').lower() == 'y'

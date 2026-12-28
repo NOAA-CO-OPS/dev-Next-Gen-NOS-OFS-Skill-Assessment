@@ -35,6 +35,7 @@ from typing import Any
 import numpy as np
 
 import ofs_skill.model_processing.indexing as indexing
+from ofs_skill.model_processing.station_distance import wrap_longitude
 from ofs_skill.obs_retrieval import utils
 from ofs_skill.obs_retrieval.currents_bins_override import (
     split_virtual_currents_id,
@@ -955,7 +956,7 @@ def write_ofs_ctlfile(prop: Any, model: Any, logger: Logger) -> Any:
                                         f'{list_of_nearest_node[i]} '
                                         f'{layer} '
                                         f'{float(y_1d_s[node_i]):.3f}  '
-                                        f'{float(x_1d_s[node_i]) - 360:.3f}  '
+                                        f'{wrap_longitude(x_1d_s[node_i]):.3f}  '
                                         f'{station_id[i]}  {depth:.1f}\n'
                                     )
                         else:

@@ -969,7 +969,8 @@ def _precompute_current_data(prop, model, ofs_ctlfile, logger):
 def _precompute_scalar_data(prop, model, ofs_ctlfile, model_var, logger):
     """Batch-extract scalar (temp/salt/water level) station data.
 
-    Returns a dict with 'scalar_data' numpy array.
+    Returns a dict with 'scalar_data' numpy array, or None when there is no
+    batch layout and the caller should extract station by station.
     """
     n_stations = len(ofs_ctlfile[1])
     indices = [int(ofs_ctlfile[1][i]) for i in range(n_stations)]
@@ -1000,6 +1001,11 @@ def _precompute_scalar_data(prop, model, ofs_ctlfile, model_var, logger):
                 **extract_kwargs,
             )
         return {'scalar_data': scalar_data}
+
+    if prop.model_source == 'adcirc' and model_var != 'zeta':
+        # STOFS-2D-Global has water level only. Leave anything else to the
+        # sequential path, which raises a clear ValueError.
+        return None
 
     actual_var = model_var
     if prop.model_source == 'roms' and model_var == 'salinity':
@@ -1063,6 +1069,13 @@ def _precompute_scalar_data(prop, model, ofs_ctlfile, model_var, logger):
                 scalar_data = _batch_extract(
                     model, actual_var, indices, None, logger=logger, **extract_kwargs
                 )
+    elif prop.model_source == 'adcirc':
+        # Stations zeta is (time, station): no depth axis.
+        scalar_data = _batch_extract(
+            model, actual_var, indices, None, logger=logger, **extract_kwargs
+        )
+    else:
+        return None
 
     return {'scalar_data': scalar_data}
 

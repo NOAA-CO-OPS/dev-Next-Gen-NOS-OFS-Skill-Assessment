@@ -83,3 +83,12 @@ def station_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
         Use :func:`calculate_station_distance` instead.
     """
     return calculate_station_distance(lat1, lon1, lat2, lon2)
+
+
+def wrap_longitude(lon: float) -> float:
+    """
+    Wrap a longitude in decimal degrees to the range [-180, 180).
+
+    Accepts either convention (-180..180 or 0..360).
+    """
+    return (float(lon) + 180.0) % 360.0 - 180.0

@@ -126,12 +126,14 @@ _OTHER_OFS = sorted(
 def test_other_ofs_selection_unchanged(ofs):
     # On the real extent shapefiles, every OFS other than stofs_2d_glo gets
     # exactly what the original selection (get_response_1, falling back to
-    # get_response_2, then the STOFS longitude normalisation) gives.
+    # get_response_2, then the STOFS longitude normalisation) gives. The
+    # normalisation is skipped for an extent that crosses the date line
+    # (stofs_3d_pac; see stofs_3d_pac_date_line_test.py).
     path = Path(__file__).resolve().parents[1] / 'ofs_extents' / f'{ofs}.shp'
     first = shapefile.Reader(str(path)).shapeRecords()[0].shape.__geo_interface__
     lat_1, lat_2, lon_1, lon_2, mask = (
         get_response_1(first) or get_response_2(first))
-    if 'stofs' in ofs:
+    if 'stofs' in ofs and ofs != 'stofs_3d_pac':
         lons = normalize_longitudes([pt[0] for pt in mask])
         mask = [(float(lon), pt[1]) for lon, pt in zip(lons, mask)]
         lon_1, lon_2 = float(min(lons)), float(max(lons))
