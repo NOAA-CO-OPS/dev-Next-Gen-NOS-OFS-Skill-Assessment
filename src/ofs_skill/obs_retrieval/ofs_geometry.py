@@ -197,7 +197,13 @@ def get_largest_exterior(
     else:
         raise ValueError(f"Unsupported geometry type: {first['type']}")
 
-    ofs_mask = [tuple(point) for point in max(exteriors, key=len)]
+    ofs_mask = [
+        tuple(point)
+        for point in max(
+            exteriors,
+            key=lambda ring: (Polygon(ring).area if len(ring) >= 3 else 0.0, len(ring)),
+        )
+    ]
     xx_list = [point[0] for point in ofs_mask]
     yy_list = [point[1] for point in ofs_mask]
 
@@ -263,11 +269,16 @@ def ofs_geometry(
         # at the end we grab the index of the largest polygon with:
         # [i_1[size.index(max(size))]] [i_2[size.index(max(size))]]
 
-        # The global STOFS-2D-Global extent is one polygon whose holes are
-        # land; its largest ring is a hole, so select among exteriors only.
-        # Other OFS keep the original selection below.
+        # The global STOFS-2D-Global extent (and any overlap shapefile derived
+        # from it) has land holes whose vertex counts can outnumber the outer
+        # ocean boundary, so select among exterior rings by polygon area.
+        ofs_lower = ofs.lower()
+        use_exterior_only = (
+            'stofs_2d_glo' in ofs_lower or ofs_lower.endswith('_overlap')
+        )
         response_1 = (
-            get_largest_exterior(first) if ofs.lower() == 'stofs_2d_glo'
+            get_largest_exterior(first)
+            if use_exterior_only
             else get_response_1(first)
         )
         if response_1 is not None:

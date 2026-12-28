@@ -414,6 +414,119 @@ def _write_figure_html(fig, out_path, scale=_PNG_EXPORT_SCALE):
     fig.write_html(out_path, config={'toImageButtonOptions': opts})
 
 
+def _build_gapped_line_xy(dt_series, val_series):
+    """Build native-cadence (x, y, mode) lists, inserting None breaks on data outages."""
+    frame = pd.DataFrame({'dt': dt_series, 'val': val_series})
+    frame['dt'] = pd.to_datetime(frame['dt'], errors='coerce')
+    frame['val'] = pd.to_numeric(frame['val'], errors='coerce')
+    frame = (
+        frame[
+            frame['dt'].notna()
+            & frame['val'].notna()
+            & frame['val'].map(lambda v: math.isfinite(float(v)))
+        ]
+        .sort_values(by='dt', kind='mergesort')
+        .reset_index(drop=True)
+    )
+    if frame.empty:
+        return [], [], 'lines'
+
+    dts = frame['dt'].tolist()
+    vals = [float(v) for v in frame['val'].tolist()]
+    if len(dts) == 1:
+        return dts, vals, 'lines+markers'
+
+    pos_diffs = sorted(
+        (dts[idx] - dts[idx - 1]).total_seconds()
+        for idx in range(1, len(dts))
+        if (dts[idx] - dts[idx - 1]).total_seconds() > 0
+    )
+    median_sec = pos_diffs[len(pos_diffs) // 2] if pos_diffs else 3600.0
+    gap_limit_sec = max(median_sec * 3.5, 3.0 * 3600.0)
+
+    out_x = [dts[0]]
+    out_y = [vals[0]]
+    has_segment = False
+    for idx in range(1, len(dts)):
+        dt_sec = (dts[idx] - dts[idx - 1]).total_seconds()
+        if dt_sec > gap_limit_sec:
+            out_x.append(dts[idx])
+            out_y.append(None)
+        else:
+            has_segment = True
+        out_x.append(dts[idx])
+        out_y.append(vals[idx])
+
+    return out_x, out_y, ('lines' if has_segment else 'lines+markers')
+
+
+def _load_wl_datum_fail_stations(control_dir, ofs_name, logger=None):
+    """Return the set of Station IDs with failed datum conversion for ofs_name."""
+    if not control_dir:
+        return set()
+    report_path = os.path.join(
+        control_dir, f'{str(ofs_name).strip().lower()}_wl_datum_report.csv'
+    )
+    if not os.path.isfile(report_path) or os.path.getsize(report_path) == 0:
+        return set()
+    try:
+        df_rep = pd.read_csv(report_path, dtype={'Station ID': str})
+    except (OSError, ValueError, pd.errors.EmptyDataError) as err:
+        if logger is not None:
+            logger.warning(
+                'Could not read datum report %s: %s', report_path, err
+            )
+        return set()
+
+    if (
+        'Station ID' not in df_rep.columns
+        or 'Datum conversion pass/fail' not in df_rep.columns
+    ):
+        return set()
+
+    fail_mask = (
+        df_rep['Datum conversion pass/fail']
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .eq('fail')
+    )
+    return {
+        s.removesuffix('.0')
+        for s in df_rep.loc[fail_mask, 'Station ID']
+        .dropna()
+        .astype(str)
+        .str.strip()
+        if s
+    }
+
+
+def _normalize_lon_series_180(series):
+    """Wrap numeric longitudes (including 0..360 extents) into [-180, 180]."""
+    nums = pd.to_numeric(series, errors='coerce')
+    return ((nums + 180.0) % 360.0) - 180.0
+
+
+def _dateline_aware_lon_center_and_span(lon_series):
+    """Return (center_lon_180, lon_span_deg, sort_lons) handling 180 deg crossings."""
+    norm_all = _normalize_lon_series_180(lon_series)
+    lons_180 = norm_all.dropna()
+    if lons_180.empty:
+        return 0.0, 0.0, norm_all
+
+    span_180 = float(lons_180.max() - lons_180.min())
+    lons_360 = lons_180 % 360.0
+    span_360 = float(lons_360.max() - lons_360.min())
+
+    if span_360 + 1e-6 < span_180:
+        mid_360 = 0.5 * float(lons_360.min() + lons_360.max())
+        center_lon = ((mid_360 + 180.0) % 360.0) - 180.0
+        return center_lon, span_360, (norm_all % 360.0)
+
+    center_lon = 0.5 * float(lons_180.min() + lons_180.max())
+    return center_lon, span_180, norm_all
+
+
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
 def generate_comparisons(
     models,
@@ -452,6 +565,13 @@ def generate_comparisons(
     )
     visual_dir = os.path.join(comparisons_root, 'time_series')
     os.makedirs(visual_dir, exist_ok=True)
+    control_dir = os.path.join(
+        home_path, dir_params.get('control_files_dir', 'control_files')
+    )
+    datum_fails_by_ofs = {
+        m['ofs']: _load_wl_datum_fail_stations(control_dir, m['ofs'], logger)
+        for m in models
+    }
 
     comp_prefix = '_vs_'.join(m['key'] for m in models)
 
@@ -635,36 +755,114 @@ def generate_comparisons(
 
                     try:
                         date_cols = ['year', 'month', 'day', 'hour', 'minute']
-                        merged = None
+                        obs_merged = None
+                        obs_cols = []
+                        model_series_by_key = {}
                         active_models = []
 
                         for m, filepath in matched_models:
                             df_m = pd.read_csv(
                                 filepath, sep=r'\s+', names=col_names, header=0
                             )
-                            df_m['DateTime'] = pd.to_datetime(df_m[date_cols])
-                            df_m = df_m.drop_duplicates(
-                                subset=['DateTime']
-                            ).reset_index(drop=True)
-
+                            df_m['DateTime'] = pd.to_datetime(
+                                df_m[date_cols], errors='coerce'
+                            )
                             if short_var == 'cu':
-                                df_m['OBS'] = df_m['OBS_SPD'] * 1.943844
-                                df_m['OFS'] = df_m['OFS_SPD'] * 1.943844
-
-                            ofs_col = f"OFS_{m['key']}"
-                            df_m = df_m.rename(columns={'OFS': ofs_col})
-
-                            if merged is None:
-                                merged = df_m[['DateTime', 'OBS', ofs_col]]
+                                df_m['OBS'] = (
+                                    pd.to_numeric(
+                                        df_m['OBS_SPD'], errors='coerce'
+                                    )
+                                    * 1.943844
+                                )
+                                df_m['OFS'] = (
+                                    pd.to_numeric(
+                                        df_m['OFS_SPD'], errors='coerce'
+                                    )
+                                    * 1.943844
+                                )
                             else:
-                                merged = pd.merge(
-                                    merged,
-                                    df_m[['DateTime', ofs_col]],
+                                df_m['OBS'] = pd.to_numeric(
+                                    df_m['OBS'], errors='coerce'
+                                )
+                                df_m['OFS'] = pd.to_numeric(
+                                    df_m['OFS'], errors='coerce'
+                                )
+
+                            df_m = (
+                                df_m[
+                                    df_m['DateTime'].notna()
+                                    & df_m['OBS'].notna()
+                                    & df_m['OFS'].notna()
+                                ]
+                                .sort_values(by='DateTime', kind='mergesort')
+                                .drop_duplicates(subset=['DateTime'])
+                                .reset_index(drop=True)
+                            )
+                            if df_m.empty:
+                                continue
+
+                            df_m['Error'] = df_m['OFS'] - df_m['OBS']
+                            model_series_by_key[m['key']] = df_m[
+                                ['DateTime', 'OBS', 'OFS', 'Error']
+                            ]
+
+                            obs_col = f"_obs_{m['key']}"
+                            obs_part = df_m[['DateTime', 'OBS']].rename(
+                                columns={'OBS': obs_col}
+                            )
+                            obs_cols.append(obs_col)
+                            if obs_merged is None:
+                                obs_merged = obs_part
+                            else:
+                                obs_merged = pd.merge(
+                                    obs_merged,
+                                    obs_part,
                                     on='DateTime',
+                                    how='outer',
                                 )
                             active_models.append(m)
 
-                        if merged is None or merged.empty:
+                        if (
+                            len(active_models) < 2
+                            or obs_merged is None
+                            or obs_merged.empty
+                        ):
+                            logger.warning(
+                                'No overlapping timeframe for %s. Skipping.',
+                                station_key,
+                            )
+                            continue
+
+                        model_spans = [
+                            (
+                                model_series_by_key[m['key']]['DateTime'].iloc[0],
+                                model_series_by_key[m['key']]['DateTime'].iloc[-1],
+                            )
+                            for m in active_models
+                        ]
+                        has_temporal_overlap = any(
+                            max(s1, s2) <= min(e1, e2)
+                            for (s1, e1), (s2, e2) in itertools.combinations(
+                                model_spans, 2
+                            )
+                        )
+                        if not has_temporal_overlap:
+                            logger.warning(
+                                'No overlapping timeframe for %s. Skipping.',
+                                station_key,
+                            )
+                            continue
+
+                        obs_merged = obs_merged.sort_values(
+                            by='DateTime', kind='mergesort'
+                        ).reset_index(drop=True)
+                        obs_merged['OBS'] = (
+                            obs_merged[obs_cols].bfill(axis=1).iloc[:, 0]
+                        )
+                        obs_merged = obs_merged[
+                            obs_merged['OBS'].notna()
+                        ].reset_index(drop=True)
+                        if obs_merged.empty:
                             logger.warning(
                                 'No overlapping timeframe for %s. Skipping.',
                                 station_key,
@@ -678,11 +876,6 @@ def generate_comparisons(
                             f'<br><b>%{{data.name}}:</b> %{{y:.2f}} {unit}<extra></extra>'
                         )
 
-                        for m in active_models:
-                            merged[f"Error_{m['key']}"] = (
-                                merged[f"OFS_{m['key']}"] - merged['OBS']
-                            )
-
                         fig_ts = make_subplots(
                             rows=2,
                             cols=1,
@@ -691,28 +884,37 @@ def generate_comparisons(
                             row_heights=[0.7, 0.3],
                         )
 
+                        obs_x, obs_y, obs_mode = _build_gapped_line_xy(
+                            obs_merged['DateTime'], obs_merged['OBS']
+                        )
                         fig_ts.add_trace(
                             go.Scatter(
-                                x=merged['DateTime'],
-                                y=merged['OBS'],
+                                x=obs_x,
+                                y=obs_y,
                                 name='Observation',
-                                mode='lines',
+                                mode=obs_mode,
                                 hovertemplate=hover_tmpl,
                                 line=dict(color='red', width=2),
+                                marker=dict(color='red', size=5),
                             ),
                             row=1,
                             col=1,
                         )
 
                         for m in active_models:
+                            df_m_ts = model_series_by_key[m['key']]
+                            mod_x, mod_y, mod_mode = _build_gapped_line_xy(
+                                df_m_ts['DateTime'], df_m_ts['OFS']
+                            )
                             fig_ts.add_trace(
                                 go.Scatter(
-                                    x=merged['DateTime'],
-                                    y=merged[f"OFS_{m['key']}"],
+                                    x=mod_x,
+                                    y=mod_y,
                                     name=m['label'],
-                                    mode='lines',
+                                    mode=mod_mode,
                                     hovertemplate=hover_tmpl,
                                     line=dict(color=m['color'], width=1.5),
+                                    marker=dict(color=m['color'], size=5),
                                     opacity=0.8,
                                     legendgroup=m['key'],
                                 ),
@@ -720,8 +922,8 @@ def generate_comparisons(
                                 col=1,
                             )
 
-                        min_dt = merged['DateTime'].min()
-                        max_dt = merged['DateTime'].max()
+                        min_dt = obs_merged['DateTime'].min()
+                        max_dt = obs_merged['DateTime'].max()
 
                         if x1 > 0:
                             x2 = x1 * 2
@@ -767,14 +969,19 @@ def generate_comparisons(
                         )
 
                         for m in active_models:
+                            df_m_ts = model_series_by_key[m['key']]
+                            err_x, err_y, err_mode = _build_gapped_line_xy(
+                                df_m_ts['DateTime'], df_m_ts['Error']
+                            )
                             fig_ts.add_trace(
                                 go.Scatter(
-                                    x=merged['DateTime'],
-                                    y=merged[f"Error_{m['key']}"],
+                                    x=err_x,
+                                    y=err_y,
                                     name=f"{m['label']} Error",
-                                    mode='lines',
+                                    mode=err_mode,
                                     hovertemplate=hover_tmpl,
                                     line=dict(color=m['color'], width=1.5),
+                                    marker=dict(color=m['color'], size=5),
                                     opacity=0.8,
                                     showlegend=False,
                                     legendgroup=m['key'],
@@ -930,6 +1137,44 @@ def generate_comparisons(
                             row=2,
                             col=1,
                         )
+
+                        if short_var == 'wl':
+                            sid_clean = str(station).strip()
+                            mismatch_models = [
+                                m['short']
+                                for m in active_models
+                                if (
+                                    sid_clean
+                                    in datum_fails_by_ofs.get(m['ofs'], set())
+                                    or _base_station_id(sid_clean)
+                                    in datum_fails_by_ofs.get(m['ofs'], set())
+                                )
+                            ]
+                            if mismatch_models:
+                                mismatch_txt = (
+                                    '<b>Warning:<br>datum mismatch</b>'
+                                    f'<br><span style="font-size:11.5px">'
+                                    f"({', '.join(mismatch_models)})</span>"
+                                )
+                                fig_ts.add_annotation(
+                                    text=mismatch_txt,
+                                    xref='x domain',
+                                    yref='y domain',
+                                    x=0.01,
+                                    y=0.02,
+                                    xanchor='left',
+                                    yanchor='bottom',
+                                    align='left',
+                                    showarrow=False,
+                                    font=dict(
+                                        family=_PLOT_FONT,
+                                        size=14,
+                                        color='red',
+                                    ),
+                                    bgcolor='rgba(255, 255, 255, 0.82)',
+                                    row=1,
+                                    col=1,
+                                )
 
                         ts_out = os.path.join(
                             visual_dir,
@@ -3626,40 +3871,59 @@ def _interpolate_colorscale(val, cmin, cmax, colorscale):
     return colorscale[-1][1]
 
 
-def _downsample_timeseries_df(df, primary_col, max_points=320):
-    """Downsample a chronological DataFrame while preserving local min/max extrema."""
+def _downsample_timeseries_df(
+    df,
+    primary_col,
+    max_points=320,
+    extra_cols=None,
+):
+    """Downsample a chronological DataFrame while preserving per-series extrema."""
     total = len(df)
     if total <= max_points:
         return df
 
-    n_buckets = max(2, max_points // 2)
-    vals = pd.to_numeric(df[primary_col], errors='coerce').tolist()
-    keep = {0, total - 1}
+    def _pick_valid_extrema(col_name):
+        vals = pd.to_numeric(df[col_name], errors='coerce').tolist()
+        valid_pos = [
+            idx
+            for idx, v in enumerate(vals)
+            if v is not None and pd.notna(v) and math.isfinite(float(v))
+        ]
+        n_valid = len(valid_pos)
+        if n_valid == 0:
+            return set()
+        if n_valid <= max_points:
+            return set(valid_pos)
 
-    for b_idx in range(n_buckets):
-        lo = (b_idx * total) // n_buckets
-        hi = ((b_idx + 1) * total) // n_buckets
-        if hi <= lo:
-            continue
-        min_i = max_i = None
-        min_v = float('inf')
-        max_v = float('-inf')
-        for idx in range(lo, hi):
-            v = vals[idx]
-            if v is not None and pd.notna(v) and math.isfinite(float(v)):
-                fv = float(v)
+        n_buckets = max(2, max_points // 2)
+        chosen = {valid_pos[0], valid_pos[-1]}
+        for b_idx in range(n_buckets):
+            lo = (b_idx * n_valid) // n_buckets
+            hi = ((b_idx + 1) * n_valid) // n_buckets
+            if hi <= lo:
+                continue
+            min_i = max_i = None
+            min_v = float('inf')
+            max_v = float('-inf')
+            for pos in range(lo, hi):
+                r_idx = valid_pos[pos]
+                fv = float(vals[r_idx])
                 if fv < min_v:
                     min_v = fv
-                    min_i = idx
+                    min_i = r_idx
                 if fv > max_v:
                     max_v = fv
-                    max_i = idx
-        if min_i is not None:
-            keep.add(min_i)
-        if max_i is not None:
-            keep.add(max_i)
-        if min_i is None and max_i is None:
-            keep.add(lo)
+                    max_i = r_idx
+            if min_i is not None:
+                chosen.add(min_i)
+            if max_i is not None:
+                chosen.add(max_i)
+        return chosen
+
+    keep = {0, total - 1} | _pick_valid_extrema(primary_col)
+    for col in extra_cols or ():
+        if col in df.columns:
+            keep |= _pick_valid_extrema(col)
 
     return df.iloc[sorted(keep)].reset_index(drop=True)
 
@@ -3957,7 +4221,10 @@ def _load_map_station_timeseries(
 
                 if not merged_ts.empty:
                     sub_ts = _downsample_timeseries_df(
-                        merged_ts, 'OBS', max_points=320
+                        merged_ts,
+                        'OBS',
+                        max_points=320,
+                        extra_cols=model_cols,
                     )
                     models_dict = {}
                     for m_col in model_cols:
@@ -4943,7 +5210,13 @@ def _write_interactive_comparison_map_html(
       if (stActive && stActive.best_models && stActive.best_models.length) {{
         coordBits.push(objLabel + ': ' + stActive.best_models.join(', '));
       }}
-      coordsEl.textContent = coordBits.join(' \u2022 ');
+      let coordsHtml = coordBits.map(esc).join(' &bull; ');
+      if (st.datum_mismatch && st.datum_mismatch.length) {{
+        coordsHtml += (coordsHtml ? ' &bull; ' : '') +
+          '<span style="color:#dc2626;font-weight:700">Warning: datum mismatch (' +
+          esc(st.datum_mismatch.join(', ')) + ')</span>';
+      }}
+      coordsEl.innerHTML = coordsHtml;
 
       if (pinnedStation) {{
         kickerEl.textContent = 'Pinned Station \u2022 ' + vData.display;
@@ -5121,29 +5394,90 @@ def _write_interactive_comparison_map_html(
       const t1 = tArr[tArr.length - 1];
       const unitTxt = tsMeta.unit ? ' ' + tsMeta.unit : '';
 
+      function buildTraceXY(times, vals) {{
+        const validIdx = [];
+        for (let i = 0; i < vals.length; i++) {{
+          const v = vals[i];
+          if (v !== null && v !== undefined && !isNaN(v)) {{
+            validIdx.push(i);
+          }}
+        }}
+        if (!validIdx.length) {{
+          return {{ x: [], y: [], mode: 'lines' }};
+        }}
+        if (validIdx.length === 1) {{
+          return {{
+            x: [times[validIdx[0]]],
+            y: [vals[validIdx[0]]],
+            mode: 'lines+markers'
+          }};
+        }}
+
+        const dts = [];
+        for (let j = 1; j < validIdx.length; j++) {{
+          const dt = Date.parse(times[validIdx[j]]) - Date.parse(times[validIdx[j - 1]]);
+          if (dt > 0 && isFinite(dt)) dts.push(dt);
+        }}
+        dts.sort(function(a, b) {{ return a - b; }});
+        const medianDt = dts.length ? dts[Math.floor(dts.length / 2)] : 3600000;
+        const totalSpan = Date.parse(times[times.length - 1]) - Date.parse(times[0]);
+        const bucketSpan = (totalSpan > 0 && isFinite(totalSpan)) ? (totalSpan / 160) : 0;
+        const gapLimit = Math.max(medianDt * 3.5, 3 * 3600000, bucketSpan * 2.25);
+
+        const outX = [times[validIdx[0]]];
+        const outY = [vals[validIdx[0]]];
+        let hasAdjacentPair = false;
+        for (let j = 1; j < validIdx.length; j++) {{
+          const prevI = validIdx[j - 1];
+          const currI = validIdx[j];
+          const dt = Date.parse(times[currI]) - Date.parse(times[prevI]);
+          if (dt > gapLimit) {{
+            outX.push(times[currI]);
+            outY.push(null);
+          }} else {{
+            hasAdjacentPair = true;
+          }}
+          outX.push(times[currI]);
+          outY.push(vals[currI]);
+        }}
+        return {{
+          x: outX,
+          y: outY,
+          mode: hasAdjacentPair ? 'lines' : 'lines+markers'
+        }};
+      }}
+
       if (activeTsMode === 'series') {{
-        traces.push({{
-          x: tArr,
-          y: ts.obs,
-          type: 'scatter',
-          mode: 'lines',
-          name: 'Obs',
-          line: {{ color: '{_TEXT_PRIMARY}', width: 1.7 }},
-          hovertemplate: '<b>Obs:</b> %{{y:.2f}}' + unitTxt + '<extra></extra>'
-        }});
+        const obsPts = buildTraceXY(tArr, ts.obs);
+        if (obsPts.x.length) {{
+          traces.push({{
+            x: obsPts.x,
+            y: obsPts.y,
+            type: 'scatter',
+            mode: obsPts.mode,
+            name: 'Obs',
+            line: {{ color: '{_TEXT_PRIMARY}', width: 1.7 }},
+            marker: {{ color: '{_TEXT_PRIMARY}', size: 4 }},
+            hovertemplate: '<b>Obs:</b> %{{y:.2f}}' + unitTxt + '<extra></extra>'
+          }});
+        }}
         DATA.models.forEach(function(m) {{
           const mArr = ts.models && ts.models[m.key];
           if (mArr && mArr.length) {{
-            traces.push({{
-              x: tArr,
-              y: mArr,
-              type: 'scatter',
-              mode: 'lines',
-              name: m.short,
-              line: {{ color: m.color, width: 1.35 }},
-              opacity: 0.9,
-              hovertemplate: '<b>' + esc(m.short) + ':</b> %{{y:.2f}}' + unitTxt + '<extra></extra>'
-            }});
+            const mPts = buildTraceXY(tArr, mArr);
+            if (mPts.x.length) {{
+              traces.push({{
+                x: mPts.x,
+                y: mPts.y,
+                type: 'scatter',
+                mode: mPts.mode,
+                name: m.short,
+                line: {{ color: m.color, width: 1.35 }},
+                marker: {{ color: m.color, size: 4 }},
+                opacity: 0.9,
+                hovertemplate: '<b>' + esc(m.short) + ':</b> %{{y:.2f}}' + unitTxt + '<extra></extra>'
+              }});
+            }}
           }}
         }});
       }} else {{
@@ -5185,16 +5519,20 @@ def _write_interactive_comparison_map_html(
           const mArr = ts.models && ts.models[m.key];
           if (mArr && mArr.length) {{
             const errArr = computeErrorSeries(mArr, ts.obs, !!tsMeta.is_angle);
-            traces.push({{
-              x: tArr,
-              y: errArr,
-              type: 'scatter',
-              mode: 'lines',
-              name: m.short,
-              line: {{ color: m.color, width: 1.35 }},
-              opacity: 0.9,
-              hovertemplate: '<b>' + esc(m.short) + ':</b> %{{y:+.2f}}' + unitTxt + '<extra></extra>'
-            }});
+            const errPts = buildTraceXY(tArr, errArr);
+            if (errPts.x.length) {{
+              traces.push({{
+                x: errPts.x,
+                y: errPts.y,
+                type: 'scatter',
+                mode: errPts.mode,
+                name: m.short,
+                line: {{ color: m.color, width: 1.35 }},
+                marker: {{ color: m.color, size: 4 }},
+                opacity: 0.9,
+                hovertemplate: '<b>' + esc(m.short) + ':</b> %{{y:+.2f}}' + unitTxt + '<extra></extra>'
+              }});
+            }}
           }}
         }});
       }}
@@ -5203,6 +5541,23 @@ def _write_interactive_comparison_map_html(
         ? (tsMeta.err_y_label || (tsMeta.unit ? 'Error (' + tsMeta.unit + ')' : 'Error'))
         : (tsMeta.y_label || (tsMeta.unit ? 'Value (' + tsMeta.unit + ')' : 'Value'));
 
+      const tsAnnos = [];
+      if (st && st.datum_mismatch && st.datum_mismatch.length) {{
+        tsAnnos.push({{
+          text: '<b>Warning:<br>datum mismatch</b><br><span style="font-size:9.5px">(' + esc(st.datum_mismatch.join(', ')) + ')</span>',
+          xref: 'paper',
+          yref: 'paper',
+          x: 0.01,
+          y: 0.02,
+          xanchor: 'left',
+          yanchor: 'bottom',
+          align: 'left',
+          showarrow: false,
+          bgcolor: 'rgba(255, 255, 255, 0.84)',
+          font: {{ family: '{_PLOT_FONT}', size: 11.5, color: 'red' }}
+        }});
+      }}
+
       const tsLayout = {{
         autosize: true,
         height: 210,
@@ -5210,6 +5565,7 @@ def _write_interactive_comparison_map_html(
         paper_bgcolor: '#ffffff',
         plot_bgcolor: '#ffffff',
         showlegend: false,
+        annotations: tsAnnos,
         font: {{ family: '{_PLOT_FONT}', size: 10, color: '{_TEXT_SECONDARY}' }},
         hovermode: 'x unified',
         hoverlabel: {{
@@ -5452,7 +5808,7 @@ def _format_map_models_title(active_models):
 
 
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
-def _build_and_write_main_comparison_map(
+def _build_and_write_master_comparison_map(
     var_bundles,
     models,
     stats_to_plot,
@@ -5467,6 +5823,7 @@ def _build_and_write_main_comparison_map(
     logger,
     pair_dir=None,
     ts_dir=None,
+    datum_fails_by_ofs=None,
 ):
     """Build single Master Comparison Map with Variable switcher + Cleveland & TS inspector."""
     if not var_bundles:
@@ -5534,12 +5891,14 @@ def _build_and_write_main_comparison_map(
         if map_df.empty:
             continue
 
+        map_df['_lon'] = _normalize_lon_series_180(map_df['_lon'])
         map_df['_label'] = _station_x_labels(map_df, base_var)
         unit_str = _extract_stat_unit(var_key, base_var, logger)
 
-        mean_lon = float(map_df['_lon'].mean())
+        mean_lon, lon_diff, _ = _dateline_aware_lon_center_and_span(
+            map_df['_lon']
+        )
         mean_lat = float(map_df['_lat'].mean())
-        lon_diff = float(map_df['_lon'].max() - map_df['_lon'].min())
         lat_diff = float(map_df['_lat'].max() - map_df['_lat'].min())
         if lat_diff == 0 and lon_diff == 0:
             zoom_level = 10.0
@@ -5570,12 +5929,31 @@ def _build_and_write_main_comparison_map(
                         obs_depth = str(d_raw).strip()
                         break
 
+            sid_str = str(row_s['ID']).strip()
+            mismatch_shorts = (
+                [
+                    m['short']
+                    for m in bundle_models
+                    if (
+                        sid_str
+                        in (datum_fails_by_ofs or {}).get(m['ofs'], set())
+                        or _base_station_id(sid_str)
+                        in (datum_fails_by_ofs or {}).get(m['ofs'], set())
+                    )
+                    and pd.notna(row_s.get(f"_present_{m['key']}"))
+                    and float(row_s.get(f"_present_{m['key']}") or 0) > 0
+                ]
+                if base_var == 'wl'
+                else []
+            )
+
             stations_payload[st_key] = {
                 'id': str(row_s['ID']),
                 'label': str(row_s['_label']),
                 'lon': round(float(row_s['_lon']), 5),
                 'lat': round(float(row_s['_lat']), 5),
                 'depth': obs_depth,
+                'datum_mismatch': mismatch_shorts,
                 'stats': {},
                 'ts': None,
                 'ts_href': None,
@@ -6035,13 +6413,13 @@ def _build_and_write_main_comparison_map(
 
     out_file_map = os.path.join(
         maps_dir,
-        f'{comp_prefix}_{cast_file}_main_map.html',
+        f'{comp_prefix}_{cast_file}_master_map.html',
     )
     page_title = f'{plain_models_hdr} ({cast_title})'
     _write_interactive_comparison_map_html(
         fig_map, out_file_map, payload, page_title
     )
-    logger.info('Wrote interactive main comparison map HTML: %s', out_file_map)
+    logger.info('Wrote interactive master comparison map HTML: %s', out_file_map)
     return out_file_map
 
 
@@ -6180,12 +6558,13 @@ def generate_stat_comparisons(
             if f"Y_{m['key']}" in all_merged.columns
         ]
         if x_cols:
-            all_merged['_lon'] = (
+            raw_lon = (
                 all_merged[x_cols]
                 .apply(pd.to_numeric, errors='coerce')
                 .bfill(axis=1)
                 .iloc[:, 0]
             )
+            all_merged['_lon'] = _normalize_lon_series_180(raw_lon)
         if y_cols:
             all_merged['_lat'] = (
                 all_merged[y_cols]
@@ -6364,9 +6743,20 @@ def generate_stat_comparisons(
                     if make_bar_plots:
                         opt_df = bar_var_data.copy()
                         if '_lon' in opt_df.columns and opt_df['_lon'].notna().any():
-                            opt_df = opt_df.sort_values(
-                                by='_lon', kind='mergesort', na_position='last'
-                            ).reset_index(drop=True)
+                            _, _, opt_df['_sort_lon'] = (
+                                _dateline_aware_lon_center_and_span(
+                                    opt_df['_lon']
+                                )
+                            )
+                            opt_df = (
+                                opt_df.sort_values(
+                                    by='_sort_lon',
+                                    kind='mergesort',
+                                    na_position='last',
+                                )
+                                .drop(columns=['_sort_lon'])
+                                .reset_index(drop=True)
+                            )
                         opt_labels = _station_x_labels(opt_df, base_var)
                         fig_bar = go.Figure()
                         for m in var_models:
@@ -6569,11 +6959,17 @@ def generate_stat_comparisons(
                         }
                     )
 
+        datum_fails_by_ofs = {
+            m['ofs']: _load_wl_datum_fail_stations(
+                control_dir, m['ofs'], logger
+            )
+            for m in models
+        }
         for cast in casts_to_process:
             bundles = map_bundles_by_cast.get(cast) or []
             if not bundles:
                 continue
-            _build_and_write_main_comparison_map(
+            _build_and_write_master_comparison_map(
                 bundles,
                 models,
                 stats_to_plot,
@@ -6588,6 +6984,7 @@ def generate_stat_comparisons(
                 logger,
                 pair_dir=pair_dir,
                 ts_dir=ts_dir,
+                datum_fails_by_ofs=datum_fails_by_ofs,
             )
 
         logger.info('Saved stats comparisons to %s', vis_dir)
@@ -7438,11 +7835,14 @@ def setup_overlap_inventories(
                 unsupported_ctl = not _ofs_supports_variable(ofs, var_long)
 
                 if inv_changed or ctl_has_foreign or unsupported_ctl:
-                    for ctl_suffix in (
+                    ctl_to_purge = [
                         f'{ofs}_{short_v}_station.ctl',
                         f'{ofs}_{short_v}_model.ctl',
                         f'{ofs}_{short_v}_model_station.ctl',
-                    ):
+                    ]
+                    if short_v == 'wl':
+                        ctl_to_purge.append(f'{ofs}_wl_datum_report.csv')
+                    for ctl_suffix in ctl_to_purge:
                         ctl_p = os.path.join(control_dir, ctl_suffix)
                         if os.path.isfile(ctl_p):
                             try:
