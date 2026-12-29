@@ -19,7 +19,7 @@ dependencies:
   # --- Visualization ---
   - matplotlib=3.8.*
   - cartopy>=0.23.0
-  - plotly=5.*
+  - plotly>=5.24
   # Plotly's JSON engine defaults to 'auto': it uses orjson when the
   # package happens to be importable and the stdlib json module
   # otherwise. The two escape non-ASCII characters differently, so an

@@ -252,9 +252,15 @@ def make_2d_skill_maps(
     # cannot hand back a letterboxed download (issue #119).
     map_height = 700
     map_width = 1000
-    fig = px.scatter_mapbox(df.dropna(), lat='Y', lon='X',
+    df_clean = df.dropna()
+    center = (
+        {'lat': float(df_clean['Y'].mean()), 'lon': float(df_clean['X'].mean())}
+        if not df_clean.empty
+        else None
+    )
+    fig = px.scatter_map(df_clean, lat='Y', lon='X',
                      color=get_stat_name(maptype),  # which column to use to set the color of markers
-                     mapbox_style='carto-positron',
+                     map_style='carto-positron',
                      hover_data={'X': ':.2f',
                                  'Y': ':.2f',
                                  get_stat_name(maptype): ':.2f',
@@ -265,6 +271,7 @@ def make_2d_skill_maps(
                      # without renaming the dataframe column (which is
                      # also the color and animation_group key).
                      labels={get_stat_name(maptype): cbartitle},
+                     center=center,
                      zoom=6,
                      title=plottitle,
                      color_continuous_scale=colorscale,

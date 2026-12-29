@@ -40,6 +40,12 @@ from scipy.signal import savgol_filter
 from ofs_skill.visualization import plotting_scalar_ice
 
 
+def _rgba(color_name: str, alpha: float) -> str:
+    """Convert a Matplotlib color name and alpha to an integer-channel CSS rgba() string."""
+    r, g, b = (int(round(c * 255)) for c in mcolors.to_rgb(color_name))
+    return f'rgba({r}, {g}, {b}, {alpha})'
+
+
 def make_cubehelix_palette(
         ncolors, start_val, rot_val, light_val,
 ):
@@ -179,9 +185,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 hoverinfo='skip',
                 mode='lines',
                 line=dict(
-                    color='rgba(' +
-                    str(mcolors.to_rgb('dodgerblue'))
-                    .strip('()') + ', '+str(0.1) + ')',
+                    color=_rgba('dodgerblue', 0.1),
                     width=0,
                 ),
                 showlegend=False,
@@ -197,9 +201,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 line=dict(width=0),
                 mode='lines',
                 legendgroup='1',
-                fillcolor='rgba(' +
-                str(mcolors.to_rgb('dodgerblue'))
-                .strip('()') + ', ' + str(0.1) + ')',
+                fillcolor=_rgba('dodgerblue', 0.1),
                 fill='tonexty',
                 showlegend=showlegend[i],
             ), row=1, col=i+1,
@@ -213,10 +215,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 hoverinfo='skip',
                 mode='lines',
                 line=dict(
-                    color='rgba(' +
-                    str(mcolors.to_rgb('magenta'))
-                    .strip('()') + ', ' +
-                    str(0.1) + ')',
+                    color=_rgba('magenta', 0.1),
                     width=0,
                 ),
                 showlegend=False,
@@ -232,9 +231,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 line=dict(width=0),
                 mode='lines',
                 legendgroup='1',
-                fillcolor='rgba(' +
-                str(mcolors.to_rgb('magenta'))
-                .strip('()') + ', ' + str(0.1) + ')',
+                fillcolor=_rgba('magenta', 0.1),
                 fill='tonexty',
                 showlegend=showlegend[i],
             ), row=1, col=i+1,
@@ -264,9 +261,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 legendgroup='1',
                 showlegend=showlegend[i],
                 line=dict(
-                    color='rgba(' +
-                    str(mcolors.to_rgb('dodgerblue'))
-                    .strip('()') + ', ' + str(1) + ')',
+                    color=_rgba('dodgerblue', 1),
                     width=2,
                 ),
             ), row=1, col=i+1,
@@ -281,9 +276,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 legendgroup='1',
                 showlegend=showlegend[i],
                 line=dict(
-                    color='rgba(' +
-                    str(mcolors.to_rgb('magenta'))
-                    .strip('()') + ', ' + str(1) + ')',
+                    color=_rgba('magenta', 1),
                     width=2,
                 ),
             ), row=1, col=i+1,
@@ -309,9 +302,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                         hovertemplate='%{x}',
                         mode='markers',
                         marker=dict(
-                            color='rgba(' +
-                            str(mcolors.to_rgb('dodgerblue'))
-                            .strip('()') + ', ' + str(0.6) + ')',
+                            color=_rgba('dodgerblue', 0.6),
                             size=10,
                             line=dict(
                                 color='black',
@@ -336,9 +327,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                         hovertemplate='%{x}',
                         mode='markers',
                         marker=dict(
-                            color='rgba(' +
-                            str(mcolors.to_rgb('dodgerblue'))
-                            .strip('()') + ', ' + str(0.6) + ')',
+                            color=_rgba('dodgerblue', 0.6),
                             size=14,
                             symbol='x',
                             line=dict(
@@ -364,9 +353,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                         hovertemplate='%{x}',
                         mode='markers',
                         marker=dict(
-                            color='rgba(' +
-                            str(mcolors.to_rgb('deeppink'))
-                            .strip('()') + ', ' + str(0.6) + ')',
+                            color=_rgba('deeppink', 0.6),
                             size=10,
                             line=dict(
                                 color='black',
@@ -391,9 +378,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                         hovertemplate='%{x}',
                         mode='markers',
                         marker=dict(
-                            color='rgba(' +
-                            str(mcolors.to_rgb('deeppink'))
-                            .strip('()') + ', ' + str(0.6) + ')',
+                            color=_rgba('deeppink', 0.6),
                             size=14,
                             symbol='x',
                             line=dict(
@@ -419,9 +404,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                         hovertemplate='%{x}',
                         mode='markers',
                         marker=dict(
-                            color='rgba(' +
-                                      str(mcolors.to_rgb('black'))
-                            .strip('()') + ', ' + str(0.5) + ')',
+                            color=_rgba('black', 0.5),
                             size=10,
                             line=dict(
                                 color='black',
@@ -446,9 +429,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                         hovertemplate='%{x}',
                         mode='markers',
                         marker=dict(
-                            color='rgba(' +
-                                      str(mcolors.to_rgb('black'))
-                            .strip('()') + ', ' + str(0.5) + ')',
+                            color=_rgba('black', 0.5),
                             size=14,
                             symbol='x',
                             line=dict(
@@ -472,9 +453,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 legendgroup='2',
                 showlegend=showlegend[i],
                 line=dict(
-                    color='rgba(' +
-                    str(mcolors.to_rgb('red'))
-                    .strip('()') + ', ' + str(1) + ')',
+                    color=_rgba('red', 1),
                     width=2,
                 ),
             ), row=2, col=i+1,
@@ -489,9 +468,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 showlegend=showlegend[i],
                 mode='lines',
                 line=dict(
-                    color='rgba(' +
-                    str(mcolors.to_rgb('sienna'))
-                    .strip('()') + ', ' + str(1) + ')',
+                    color=_rgba('sienna', 1),
                     width=2,
                 ),
             ), row=2, col=i+1,
@@ -504,7 +481,7 @@ def create_1dplot_icestats(prop, time_all, logger):
         polyorder = 2
         s = pd.Series(dflist[i].SS)
         interpolated_s = s.bfill().ffill().interpolate()  # Fill NaNs
-        if interpolated_s.isna().all() is False:
+        if not interpolated_s.isna().all():
             smoothed_y = savgol_filter(interpolated_s, window_length, polyorder)
             # Reinsert NaNs
             smoothed_y[np.argwhere(np.isnan(dflist[i].SS))] = np.nan
@@ -522,9 +499,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 legendgroup='3',
                 showlegend=showlegend[i],
                 line=dict(
-                    color='rgba(' +
-                    str(mcolors.to_rgb('grey'))
-                    .strip('()') + ', ' + str(1) + ')',
+                    color=_rgba('grey', 1),
                     width=2,
                 ),
             ), row=3, col=i+1,
@@ -539,9 +514,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 legendgroup='3',
                 showlegend=showlegend[i],
                 line=dict(
-                    color='rgba(' +
-                    str(mcolors.to_rgb('darkviolet'))
-                    .strip('()') + ', ' + str(0.5) + ')',
+                    color=_rgba('darkviolet', 0.5),
                     width=1,
                 ),
             ), row=3, col=i+1,
@@ -583,11 +556,11 @@ def create_1dplot_icestats(prop, time_all, logger):
             range=[0, 100],
             row=2, col=i+1,
         )
-        if np.isnan(dflist[i].SS).all() is False:
+        if not np.isnan(dflist[i].SS).all():
             ss_ymin = np.floor(np.nanmin(dflist[i].SS))
             if ss_ymin > -1:
                 ss_ymin = -1
-        elif np.isnan(dflist[i].SS).all():
+        else:
             ss_ymin = -1
         fig.update_yaxes(
             title_text=title_text[2][i],
@@ -705,9 +678,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 legendgroup='1',
                 showlegend=showlegend[i],
                 line=dict(
-                     color='rgba(' +
-                    str(mcolors.to_rgb('dodgerblue'))
-                    .strip('()') + ', ' + str(1)+')',
+                     color=_rgba('dodgerblue', 1),
                      width=2,
                      # dash='dash',
                 ),
@@ -723,9 +694,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 showlegend=showlegend[i],
                 mode='lines',
                 line=dict(
-                     color='rgba(' +
-                    str(mcolors.to_rgb('magenta'))
-                    .strip('()') + ', ' + str(1)+')',
+                     color=_rgba('magenta', 1),
                      width=2,
                      # dash='dash',
                 ),
@@ -743,9 +712,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 showlegend=showlegend[i],
                 mode='lines',
                 line=dict(
-                     color='rgba(' +
-                    str(mcolors.to_rgb('lightseagreen'))
-                    .strip('()') + ', ' + str(1)+')',
+                     color=_rgba('lightseagreen', 1),
                      width=3,
                      # dash='dash',
                 ),
@@ -761,13 +728,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 showlegend=showlegend[i],
                 mode='lines',
                 line=dict(
-                     color='rgba(' +
-                    str(
-                        mcolors.to_rgb(
-                            'purple',
-                        ),
-                    )
-                    .strip('()') + ', ' + str(1)+')',
+                     color=_rgba('purple', 1),
                     width=1.25,
                 ),
                 # showlegend=False
@@ -783,13 +744,7 @@ def create_1dplot_icestats(prop, time_all, logger):
                 showlegend=showlegend[i],
                 mode='lines',
                 line=dict(
-                     color='rgba(' +
-                    str(
-                        mcolors.to_rgb(
-                            'red',
-                        ),
-                    )
-                    .strip('()') + ', ' + str(1)+')',
+                     color=_rgba('red', 1),
                     width=1.25,
                 ),
             ), row=2, col=i+1,
