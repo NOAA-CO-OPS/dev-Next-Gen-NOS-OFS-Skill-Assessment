@@ -463,7 +463,11 @@ def get_shapefile_intersection(
         # Guard against unpatched ofs_geometry installations where
         # get_response_1 / get_response_2 can select a dense interior land hole
         # (inherited from stofs_2d_glo) instead of the outer ocean boundary.
-        expected_geo = _largest_exterior_geo_tuple(intersection_gdf)
+        expected_geo = (
+            _largest_exterior_geo_tuple(intersection_gdf)
+            if isinstance(geo, tuple | list) and geo and geo[0] is not None
+            else None
+        )
         if expected_geo is not None:
             got_area = Polygon(geo[0]).area if len(geo[0]) >= 3 else 0.0
             exp_area = (
