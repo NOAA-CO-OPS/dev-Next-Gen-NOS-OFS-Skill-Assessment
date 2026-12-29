@@ -20,6 +20,13 @@ _COOPS_PREDICTION_DATUMS = frozenset({
 })
 
 
+class _TidalInfoDict(dict):
+    """Metadata dict carrying ``fetch_status`` as an attribute so 4-key dict
+    equality for existing callers/tests stays unchanged."""
+
+    fetch_status: str | None = None
+
+
 def _convert_tidal_datum(tidal_data, used_datum, requested_datum, lat, lon, logger):
     """
     Re-references a tidal prediction series from its retrieved datum to the
@@ -140,17 +147,18 @@ def get_station_tidal_data(start_dt, end_dt, prop, station_id, logger):
     allow_nearby = _allow_nearby_tidal_stations(logger)
 
     def try_get_tidal_data(station_id_to_try):
-        # One prediction request per station. A False return means the
-        # station rejected the query (no predictions / bad datum); do not
-        # walk the rest of datum_list for this ID.
+        # One prediction request per station. A False return means CO-OPS
+        # explicitly rejected the query (no predictions / unsupported datum);
+        # do not walk the rest of datum_list for this ID.
         retrieve_input.station = station_id_to_try
         retrieve_input.datum = api_datum
         data = retrieve_tidal_predictions(retrieve_input, logger)
         if data is False:
-            return None, None
+            return None, None, 'no_predictions'
         if data is not None and len(data) > 0:
-            return data, api_datum
-        return None, None
+            is_complete = bool(getattr(data, 'attrs', {}).get('complete', True))
+            return data, api_datum, ('ok' if is_complete else 'incomplete')
+        return None, None, 'error'
 
     lat, lon = _station_coords(
         prop.control_files_path, prop.ofs, obs_station_id, logger)
@@ -160,16 +168,22 @@ def get_station_tidal_data(start_dt, end_dt, prop, station_id, logger):
     tidal_station_id = None
     tidal_station_name = None
     tidal_station_distance = None
+    fetch_status = 'skipped'
+    primary_had_error = False
 
     if station_source.upper() in ['CO-OPS', 'COOPS', 'TC', 'TAC']:
-        tidal_data, used_datum = try_get_tidal_data(obs_station_id)
+        tidal_data, used_datum, fetch_status = try_get_tidal_data(obs_station_id)
         if tidal_data is not None:
             if used_datum != requested_datum:
                 tidal_data, used_datum = _convert_tidal_datum(
                     tidal_data, used_datum, requested_datum, lat, lon, logger)
+                if tidal_data is None:
+                    fetch_status = 'error'
             if tidal_data is not None:
                 tidal_station_id = obs_station_id
                 tidal_station_distance = 0.0
+        elif fetch_status == 'error':
+            primary_had_error = True
 
     if tidal_data is None and allow_nearby and lat is not None and lon is not None:
         logger.info(
@@ -178,36 +192,56 @@ def get_station_tidal_data(start_dt, end_dt, prop, station_id, logger):
         nearby_stations = find_nearest_tidal_stations(
             lat, lon, logger, max_stations=10)
 
+        tried_any_candidate = False
+        all_candidates_no_pred = bool(nearby_stations) and not primary_had_error
         for candidate_id, candidate_name, candidate_dist in nearby_stations:
             if candidate_id == obs_station_id:
                 continue
+            tried_any_candidate = True
 
             logger.info(
                 'Trying tidal station %s (%s) at %.1f km...',
                 candidate_id, candidate_name, candidate_dist)
-            tidal_data, used_datum = try_get_tidal_data(candidate_id)
+            cand_data, cand_datum, cand_status = try_get_tidal_data(candidate_id)
+            if cand_status != 'no_predictions':
+                all_candidates_no_pred = False
 
-            if tidal_data is not None:
-                if used_datum != requested_datum:
-                    tidal_data, used_datum = _convert_tidal_datum(
-                        tidal_data, used_datum, requested_datum, lat, lon,
+            if cand_data is not None:
+                if cand_datum != requested_datum:
+                    cand_data, cand_datum = _convert_tidal_datum(
+                        cand_data, cand_datum, requested_datum, lat, lon,
                         logger)
-                if tidal_data is None:
+                if cand_data is None:
+                    fetch_status = 'error'
                     continue
+                tidal_data = cand_data
+                used_datum = cand_datum
                 tidal_station_id = candidate_id
                 tidal_station_name = candidate_name
                 tidal_station_distance = candidate_dist
+                # Do not permanently cache a fallback neighbor as 'ok' if the
+                # primary CO-OPS station only failed due to a transient error.
+                fetch_status = 'incomplete' if primary_had_error else cand_status
                 break
+
+        if tidal_data is None:
+            if tried_any_candidate and all_candidates_no_pred:
+                fetch_status = 'no_predictions'
+            else:
+                fetch_status = 'error'
+    elif tidal_data is None and allow_nearby and (lat is None or lon is None):
+        fetch_status = 'error'
     elif tidal_data is None and not allow_nearby:
         logger.info(
             'Skipping nearby tidal search for %s station %s '
             '(allow_nearby_tidal_stations=false).',
             station_source, obs_station_id)
 
-    tidal_info = {
+    tidal_info = _TidalInfoDict({
         'tidal_station_id': tidal_station_id,
         'tidal_station_name': tidal_station_name,
         'tidal_station_distance': tidal_station_distance,
         'used_datum': used_datum,
-    }
+    })
+    tidal_info.fetch_status = fetch_status
     return tidal_data, tidal_info

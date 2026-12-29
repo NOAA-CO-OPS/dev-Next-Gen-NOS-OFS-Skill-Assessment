@@ -116,6 +116,7 @@ _NAME_TO_VARIABLE = {
     'salt': 'salinity',
     'cu': 'currents',
 }
+_VARIABLE_TO_NAME = {v: k for k, v in _NAME_TO_VARIABLE.items()}
 
 warnings.filterwarnings('ignore')
 
@@ -350,6 +351,7 @@ def ofs_ctlfile_read(prop, name_var, logger):
     # model ctl is missing or stale. Scope prop.var_list to that variable
     # so the entry does not re-pair every other configured variable.
     ctl_variable = _NAME_TO_VARIABLE.get(name_var, name_var)
+    ran_casts = getattr(prop, '_skill_ran_casts', set())
 
     def _get_skill_for_ctl_variable():
         saved_var_list = getattr(prop, 'var_list', [ctl_variable])
@@ -361,7 +363,10 @@ def ofs_ctlfile_read(prop, name_var, logger):
 
     if not os.path.isfile(filename):
         for i in prop.whichcasts:
-            prop.whichcast = i.lower()
+            cast_low = i.lower()
+            if cast_low in ran_casts:
+                continue
+            prop.whichcast = cast_low
             logger.info(f'Running scripts for whichcast = {i}')
 
             if prop.start_date_full.find('T') == -1:
@@ -751,6 +756,110 @@ def _emit_summary_barplots(prop, var_info, logger):
             prop.whichcast = saved_whichcast
 
 
+def _check_pair_files_for_variable(
+    read_ofs_ctl_file, prop, name_var, logger, run_window=None
+):
+    """Validate per-station ``.int`` files for one variable across ``prop.whichcasts``.
+
+    Deletes any pair file invalidated by ``--Continue_Run``, carrying a stale
+    cache-manifest signature, or failing to cover ``run_window`` (unless built
+    during this process for a cast whose ``get_skill`` pass already ran).
+    Returns the set of lowercase cast names that need ``get_skill()``.
+    """
+    if prop.start_date_full.find('T') == -1:
+        prop.start_date_full = prop.start_date_full_before
+        prop.end_date_full = prop.end_date_full_before
+    if run_window is None:
+        run_window = parse_run_window(prop, logger)
+    continue_run = getattr(prop, 'continue_run', False)
+    ran_casts = getattr(prop, '_skill_ran_casts', set())
+    variable = _NAME_TO_VARIABLE.get(name_var, name_var)
+    casts_needing_skill = set()
+
+    for i in range(len(read_ofs_ctl_file[1])):
+        for cast in prop.whichcasts:
+            current_cast = cast.lower()
+            pair_file = (
+                f'{prop.data_skill_1d_pair_path}/'
+                f'{prop.ofs}_{name_var}_{read_ofs_ctl_file[-1][i]}_'
+                f'{read_ofs_ctl_file[1][i]}_{current_cast}_'
+                f'{prop.ofsfiletype}_pair.int'
+            )
+            deleted_stale = False
+            if (
+                continue_run
+                and os.path.isfile(pair_file)
+                and not created_this_run(pair_file)
+            ):
+                logger.info(
+                    'Continuation run: removing %s so pairing and skill '
+                    'are recomputed over the extended series.',
+                    pair_file,
+                )
+                if remove_stale_artifact(
+                    pair_file, prop.data_skill_1d_pair_path, logger
+                ):
+                    deleted_stale = True
+            elif os.path.isfile(pair_file):
+                pair_extra = {'whichcast': current_cast}
+                if current_cast == 'forecast_a':
+                    pair_extra['forecast_hr'] = getattr(prop, 'forecast_hr', None)
+                pair_sig = cache_manifest.run_signature(
+                    prop, variable=variable, extra=pair_extra
+                )
+                if not cache_manifest.artifact_is_fresh(pair_file, pair_sig):
+                    logger.warning(
+                        'Paired dataset %s was built for different run '
+                        'parameters and is likely left over from an '
+                        'earlier run. Deleting it so it is regenerated.',
+                        pair_file,
+                    )
+                    if remove_stale_artifact(
+                        pair_file, prop.data_skill_1d_pair_path, logger
+                    ):
+                        cache_manifest.forget_artifact(
+                            pair_file, prop.data_skill_1d_pair_path, logger
+                        )
+                        cache_manifest.note_stale('paired')
+                        deleted_stale = True
+                elif (
+                    run_window is not None
+                    and (
+                        not created_this_run(pair_file)
+                        or current_cast not in ran_casts
+                    )
+                    and not covers_run_window(
+                        pair_file, run_window[0], run_window[1], logger=logger
+                    )
+                ):
+                    logger.warning(
+                        'Paired dataset %s does not cover the run window '
+                        '%s to %s and is likely left over from an earlier '
+                        'run. Deleting it so it is regenerated.',
+                        pair_file,
+                        run_window[0],
+                        run_window[1],
+                    )
+                    if remove_stale_artifact(
+                        pair_file, prop.data_skill_1d_pair_path, logger
+                    ):
+                        deleted_stale = True
+                    cache_manifest.forget_artifact(
+                        pair_file, prop.data_skill_1d_pair_path, logger
+                    )
+            if not os.path.isfile(pair_file):
+                if (
+                    (deleted_stale or current_cast not in ran_casts)
+                    and (
+                        prop.ofsfiletype == 'fields'
+                        or read_ofs_ctl_file[1][i] >= 0
+                    )
+                ):
+                    casts_needing_skill.add(current_cast)
+
+    return casts_needing_skill
+
+
 def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
     """
     Pre-check for missing paired data files and call get_skill()
@@ -758,75 +867,9 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
     parallel dispatch because get_skill() mutates shared state
     (prop.whichcast) and creates control files.
     """
-    casts_needing_skill = set()
-    run_window = parse_run_window(prop, logger)
-    continue_run = getattr(prop, 'continue_run', False)
-    for i in range(len(read_ofs_ctl_file[1])):
-        for cast in prop.whichcasts:
-            current_cast = cast.lower()
-            pair_file = (
-                f'{prop.data_skill_1d_pair_path}/'
-                f'{prop.ofs}_{var_info[1]}_{read_ofs_ctl_file[-1][i]}_'
-                f'{read_ofs_ctl_file[1][i]}_{current_cast}_'
-                f'{prop.ofsfiletype}_pair.int'
-            )
-            # A continuation run is about to extend the .obs/.prd this
-            # pair was built from, so whatever is here is by definition
-            # out of date -- and pairing is cheap next to the fetch and
-            # extraction it follows. Dropping every pair file (rather
-            # than only the ones that fail the coverage check) is what
-            # makes the result identical to a from-scratch run instead
-            # of merely close to it.
-            if (continue_run and os.path.isfile(pair_file)
-                    and not created_this_run(pair_file)):
-                # Only pairs left over from the earlier, shorter run.
-                # This function runs once per variable while get_skill
-                # re-pairs every variable, so without the
-                # created_this_run guard each variable would delete the
-                # pairs the previous variable's get_skill just wrote and
-                # force another full re-pair.
-                logger.info(
-                    'Continuation run: removing %s so pairing and skill '
-                    'are recomputed over the extended series.', pair_file)
-                remove_stale_artifact(
-                    pair_file, prop.data_skill_1d_pair_path, logger)
-            # Pair filenames do not encode the run window, so a file left
-            # over from an earlier run would be cropped to 0-1 points at
-            # plot time. Delete it and regenerate instead.
-            elif (os.path.isfile(pair_file) and run_window is not None
-                    and not covers_run_window(
-                        pair_file, run_window[0], run_window[1],
-                        logger=logger)):
-                logger.warning(
-                    'Paired dataset %s does not cover the run window '
-                    '%s to %s and is likely left over from an earlier '
-                    'run. Deleting it so it is regenerated.',
-                    pair_file, run_window[0], run_window[1])
-                remove_stale_artifact(
-                    pair_file, prop.data_skill_1d_pair_path, logger)
-                cache_manifest.forget_artifact(pair_file, prop.data_skill_1d_pair_path, logger)
-            # Even a window-covering pair file may have been built under
-            # different datum/station-owner/bins parameters. The manifest
-            # catches that; delete and regenerate on a signature mismatch.
-            elif os.path.isfile(pair_file):
-                pair_sig = cache_manifest.run_signature(
-                    prop,
-                    variable=_NAME_TO_VARIABLE.get(var_info[1], var_info[1]),
-                    extra={'whichcast': current_cast})
-                if not cache_manifest.artifact_is_fresh(pair_file, pair_sig):
-                    logger.warning(
-                        'Paired dataset %s was built for different run '
-                        'parameters and is likely left over from an '
-                        'earlier run. Deleting it so it is regenerated.',
-                        pair_file)
-                    if remove_stale_artifact(
-                            pair_file, prop.data_skill_1d_pair_path, logger):
-                        cache_manifest.forget_artifact(pair_file, prop.data_skill_1d_pair_path, logger)
-                        cache_manifest.note_stale('paired')
-            if not os.path.isfile(pair_file):
-                if prop.ofsfiletype == 'fields' or read_ofs_ctl_file[1][i] >= 0:
-                    casts_needing_skill.add(current_cast)
-
+    casts_needing_skill = _check_pair_files_for_variable(
+        read_ofs_ctl_file, prop, var_info[1], logger
+    )
     for current_cast in sorted(casts_needing_skill):
         logger.info('Pre-generating paired data via get_skill for cast %s', current_cast)
         prop.whichcast = current_cast
@@ -844,7 +887,6 @@ def _ensure_paired_data_exists(read_ofs_ctl_file, prop, var_info, logger):
             get_skill(prop, logger)
         finally:
             prop.var_list = saved_var_list
-
 
 def create_1dplot_2nd_part(read_ofs_ctl_file, prop, var_info, logger):
     """
@@ -993,6 +1035,86 @@ def _plot_variable(variable, prop, logger):
     if read_ofs_ctl_file is not None:
         create_1dplot_2nd_part(read_ofs_ctl_file, prop, var_info, logger)
         _emit_summary_barplots(prop, var_info, logger)
+
+
+def _ensure_all_variables_ready(prop, logger):
+    """Ensure obs (.ctl + .obs), model (.ctl + .prd), and paired (.int + skill CSVs)
+    are built across ALL requested variables together before plotting begins.
+    """
+    prop._skill_ran_casts = set()
+    if prop.start_date_full.find('T') == -1:
+        prop.start_date_full = prop.start_date_full_before
+        prop.end_date_full = prop.end_date_full_before
+    run_window = parse_run_window(prop, logger)
+
+    all_casts_needed = False
+    ctl_by_var = {}
+    for variable in prop.var_list:
+        nv = _VARIABLE_TO_NAME.get(variable)
+        if nv is None:
+            continue
+        mctl = (
+            f'{prop.control_files_path}/{prop.ofs}_{nv}_model.ctl'
+            if prop.ofsfiletype == 'fields'
+            else f'{prop.control_files_path}/{prop.ofs}_{nv}_model_station.ctl'
+        )
+        if not os.path.isfile(mctl):
+            all_casts_needed = True
+            ctl_by_var[variable] = None
+            continue
+        ctl_sig = cache_manifest.run_signature(prop, variable=variable)
+        if not cache_manifest.artifact_is_fresh(mctl, ctl_sig):
+            if remove_stale_artifact(mctl, prop.control_files_path, logger):
+                cache_manifest.forget_artifact(
+                    mctl, prop.control_files_path, logger
+                )
+                cache_manifest.note_stale('model ctl')
+            all_casts_needed = True
+            ctl_by_var[variable] = None
+        elif os.path.getsize(mctl) > 0:
+            ctl_by_var[variable] = parse_ofs_ctlfile(mctl)
+        else:
+            ctl_by_var[variable] = None
+
+    casts_needed_set = set()
+    if all_casts_needed:
+        casts_needed_set.update(c.lower() for c in prop.whichcasts)
+    # Forecast-horizon (-hs) runs inside get_skill() for forecast_b and its
+    # per-cycle outputs are not tracked as _pair.int files.
+    if bool(getattr(prop, 'horizonskill', False)):
+        for cast in prop.whichcasts:
+            if cast.lower() == 'forecast_b':
+                casts_needed_set.add('forecast_b')
+
+    for variable in prop.var_list:
+        parsed_ctl = ctl_by_var.get(variable)
+        if parsed_ctl is None:
+            continue
+        nv = _VARIABLE_TO_NAME[variable]
+        casts_needed_set.update(
+            _check_pair_files_for_variable(
+                parsed_ctl, prop, nv, logger, run_window=run_window
+            )
+        )
+
+    casts_needing_skill = []
+    for cast in prop.whichcasts:
+        c_low = cast.lower()
+        if c_low in casts_needed_set and c_low not in casts_needing_skill:
+            casts_needing_skill.append(c_low)
+
+    for c_low in casts_needing_skill:
+        prop.whichcast = c_low
+        logger.info(
+            'Running skill assessment for whichcast = %s across all variables: %s',
+            c_low,
+            prop.var_list,
+        )
+        if prop.start_date_full.find('T') == -1:
+            prop.start_date_full = prop.start_date_full_before
+            prop.end_date_full = prop.end_date_full_before
+        get_skill(prop, logger)
+        prop._skill_ran_casts.add(c_low)
 
 
 def create_1dplot(prop, logger):
@@ -1174,7 +1296,7 @@ def create_1dplot(prop, logger):
         logger.error(error_message)
         sys.exit(-1)
 
-# Route SECOFS to its local validation check
+    # Route SECOFS to its local validation check
     if prop.ofs == 'secofs':
         validate_secofs_local_vdatum(prop, logger)
     elif prop.ofs not in ['loofs2'] and 'stofs' not in prop.ofs:
@@ -1189,10 +1311,10 @@ def create_1dplot(prop, logger):
 
         try:
             if 'l' not in prop.ofs[0]:
-                vdatums[f'{prop.datum.lower()}tomsl']
+                _ = vdatums[f'{prop.datum.lower()}tomsl']
             else:
                 if prop.datum.lower() != 'lwd':
-                    vdatums[f'{prop.datum.lower()}tolwd']
+                    _ = vdatums[f'{prop.datum.lower()}tolwd']
             logger.info('Specified datum %s available for model conversion!', prop.datum)
         except KeyError:
             if prop.ofs.lower() not in ['loofs', 'lmhofs', 'leofs', 'lsofs', 'loofs2']:
@@ -1201,11 +1323,15 @@ def create_1dplot(prop, logger):
             else:
                 logger.warning('Datum %s is NOT available for %s! Switching to IGLD...', prop.datum, prop.ofs)
                 prop.datum = 'IGLD85'
-        else:
+        except Exception as exc:
             logger.error(
                 'Failure checking for datum netcdf file on the NODD S3 '
-                'bucket! Datum conversions may fail. Continuing...'
+                'bucket (%s)! Datum conversions may fail. Continuing...',
+                exc,
             )
+        finally:
+            if hasattr(vdatums, 'close'):
+                vdatums.close()
 
     # PROJ vertical-datum grid preflight (issues #127, #216, #295).
     # Proves this host can build a vertical datum pipeline before the run
@@ -1414,6 +1540,11 @@ def create_1dplot(prop, logger):
     # ofs_ctlfile_read() may trigger get_skill() -> get_node_ofs(), which
     # loads the model. Variable parallelism is handled inside get_node_ofs
     # and get_skill, where the model is loaded once and shared.
+    # Ensure obs (.ctl + .obs), model (.ctl + .prd), and paired (.int + skill CSVs)
+    # are built across ALL requested variables together BEFORE the per-variable
+    # plotting loop begins.
+    _ensure_all_variables_ready(prop, logger)
+
     for variable in prop.var_list:
         _plot_variable(variable, prop, logger)
 

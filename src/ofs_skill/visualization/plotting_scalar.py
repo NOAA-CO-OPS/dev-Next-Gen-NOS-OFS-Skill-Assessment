@@ -31,6 +31,9 @@ from plotly.subplots import make_subplots
 
 import ofs_skill.visualization.make_static_plots as make_static_plots
 from ofs_skill.obs_retrieval.get_station_tidal_data import get_station_tidal_data
+from ofs_skill.skill_assessment.metrics_paired_one_d import (
+    load_or_fetch_tidal_predictions,
+)
 from ofs_skill.utils import plot_units
 from ofs_skill.visualization.make_static_plots import combine_obs_across_casts
 from ofs_skill.visualization.plotting_functions import (
@@ -314,12 +317,20 @@ def oned_scalar_plot(
             'used_datum': None,
         }
         try:
-            data_times = obs_df.DateTime
+            data_times = obs_df.DateTime.dropna()
             start_dt = data_times.min().to_pydatetime()
             end_dt = data_times.max().to_pydatetime()
-            tidal_data, tidal_info = get_station_tidal_data(
-                start_dt, end_dt, prop, station_id[0], logger
+
+            tidal_data, tidal_info_loaded = load_or_fetch_tidal_predictions(
+                start_dt,
+                end_dt,
+                prop,
+                str(station_id[0]),
+                logger,
+                fetcher=get_station_tidal_data,
             )
+            if tidal_info_loaded:
+                tidal_info.update(tidal_info_loaded)
 
             if tidal_data is not None and len(tidal_data) > 0:
                 # Build hover text with source information including distance
@@ -447,50 +458,52 @@ def oned_scalar_plot(
 
     # Add target error ranges to diff plot
     # Target error range (yellow, center band: -X1 to +X1)
-    x_data = obs_df.DateTime
-    fig.add_trace(go.Scatter(
-        x=x_data, y=[X1]*len(x_data),
-        mode='lines', line=dict(width=0),
-        showlegend=False, hoverinfo='skip',
-    ), row=2, col=1)
-    fig.add_trace(go.Scatter(
-        x=x_data, y=[-X1]*len(x_data),
-        mode='lines', line=dict(width=0),
-        fill='tonexty', fillcolor='rgba(255,165,0,0.15)',
-        name='Target error range',
-        showlegend=True, hoverinfo='skip',
-    ), row=2, col=1)
-    # 2x error range upper (red, +X1 to +2*X1)
-    fig.add_trace(go.Scatter(
-        x=x_data, y=[2*X1]*len(x_data),
-        mode='lines', line=dict(width=0),
-        showlegend=False, hoverinfo='skip',
-    ), row=2, col=1)
-    fig.add_trace(go.Scatter(
-        x=x_data, y=[X1]*len(x_data),
-        mode='lines', line=dict(width=0),
-        fill='tonexty', fillcolor='rgba(255,0,0,0.15)',
-        name='2x target error range',
-        showlegend=True, hoverinfo='skip',
-    ), row=2, col=1)
-    # 2x error range lower (red, -2*X1 to -X1)
-    fig.add_trace(go.Scatter(
-        x=x_data, y=[-X1]*len(x_data),
-        mode='lines', line=dict(width=0),
-        showlegend=False, hoverinfo='skip',
-    ), row=2, col=1)
-    fig.add_trace(go.Scatter(
-        x=x_data, y=[-2*X1]*len(x_data),
-        mode='lines', line=dict(width=0),
-        fill='tonexty', fillcolor='rgba(255,0,0,0.15)',
-        showlegend=False, hoverinfo='skip',
-    ), row=2, col=1)
+    valid_times = obs_df.DateTime.dropna()
+    if not valid_times.empty:
+        x_data = [valid_times.min(), valid_times.max()]
+        fig.add_trace(go.Scatter(
+            x=x_data, y=[X1]*len(x_data),
+            mode='lines', line=dict(width=0),
+            showlegend=False, hoverinfo='skip',
+        ), row=2, col=1)
+        fig.add_trace(go.Scatter(
+            x=x_data, y=[-X1]*len(x_data),
+            mode='lines', line=dict(width=0),
+            fill='tonexty', fillcolor='rgba(255,165,0,0.15)',
+            name='Target error range',
+            showlegend=True, hoverinfo='skip',
+        ), row=2, col=1)
+        # 2x error range upper (red, +X1 to +2*X1)
+        fig.add_trace(go.Scatter(
+            x=x_data, y=[2*X1]*len(x_data),
+            mode='lines', line=dict(width=0),
+            showlegend=False, hoverinfo='skip',
+        ), row=2, col=1)
+        fig.add_trace(go.Scatter(
+            x=x_data, y=[X1]*len(x_data),
+            mode='lines', line=dict(width=0),
+            fill='tonexty', fillcolor='rgba(255,0,0,0.15)',
+            name='2x target error range',
+            showlegend=True, hoverinfo='skip',
+        ), row=2, col=1)
+        # 2x error range lower (red, -2*X1 to -X1)
+        fig.add_trace(go.Scatter(
+            x=x_data, y=[-X1]*len(x_data),
+            mode='lines', line=dict(width=0),
+            showlegend=False, hoverinfo='skip',
+        ), row=2, col=1)
+        fig.add_trace(go.Scatter(
+            x=x_data, y=[-2*X1]*len(x_data),
+            mode='lines', line=dict(width=0),
+            fill='tonexty', fillcolor='rgba(255,0,0,0.15)',
+            showlegend=False, hoverinfo='skip',
+        ), row=2, col=1)
 
-    fig.add_hline(
-        y=0, line_width=1,
-        line_color='black',
-        row=2, col=1,
-    )
+        fig.add_hline(
+            y=0, line_width=1,
+            line_color='black',
+            row=2, col=1,
+        )
 
     # Check if end datetime is > current date
     max_datetime = now_fores_paired[0].DateTime.max().replace(tzinfo=UTC)

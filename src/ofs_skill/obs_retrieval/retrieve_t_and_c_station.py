@@ -2473,6 +2473,7 @@ def retrieve_tidal_predictions(
 
     t_c.delta = timedelta(days=30)
     t_c.total_date, t_c.total_var = [], []
+    had_chunk_error = False
 
     while t_c.start_dt <= t_c.end_dt:
         date_i = t_c.start_dt.strftime('%Y%m%d%%20%H:%M')
@@ -2487,34 +2488,55 @@ def retrieve_tidal_predictions(
 
         try:
             response = _rate_limited_get(t_c.station_url, timeout=120)
-            response.raise_for_status()
-            obs = response.json()
+            obs = None
+            if response.status_code == 400:
+                try:
+                    parsed = response.json()
+                    if isinstance(parsed, dict) and 'error' in parsed:
+                        obs = parsed
+                except ValueError:
+                    obs = None
+            if obs is None:
+                response.raise_for_status()
+                obs = response.json()
             logger.info(
                 'CO-OPS station %s contacted for tidal predictions.',
                 retrieve_input.station
             )
-        except requests.exceptions.RequestException as ex:
+        except (requests.exceptions.RequestException, ValueError) as ex:
             logger.warning(
                 'CO-OPS tidal predictions retrieval failed for %s: %s',
                 retrieve_input.station, ex
             )
+            had_chunk_error = True
             t_c.start_dt += t_c.delta
             continue
 
         # Check for API error message (station doesn't support predictions)
-        if 'error' in obs:
-            error_msg = obs['error'].get('message', str(obs['error']))
+        if isinstance(obs, dict) and 'error' in obs:
+            error_msg = (
+                obs['error'].get('message', str(obs['error']))
+                if isinstance(obs['error'], dict)
+                else str(obs['error'])
+            )
             logger.debug(
                 'CO-OPS API error for station %s: %s',
                 retrieve_input.station, error_msg
             )
-            # Return False to indicate station doesn't support predictions
-            return False
+            # Only return False ("no predictions") when CO-OPS explicitly
+            # rejected the predictions query and no prior chunk failed/succeeded.
+            if not t_c.total_date and not had_chunk_error:
+                return False
+            had_chunk_error = True
+            t_c.start_dt += t_c.delta
+            continue
 
-        if 'predictions' in obs.keys():
+        if isinstance(obs, dict) and 'predictions' in obs:
             for i in range(len(obs['predictions'])):
                 t_c.total_date.append(obs['predictions'][i]['t'])
                 t_c.total_var.append(obs['predictions'][i]['v'])
+        else:
+            had_chunk_error = True
 
         t_c.start_dt += t_c.delta
 
@@ -2543,6 +2565,7 @@ def retrieve_tidal_predictions(
 
     if len(obs_df.DateTime) > 0:
         obs_df = obs_df.sort_values(by='DateTime').drop_duplicates()
+        obs_df.attrs['complete'] = not had_chunk_error
         return obs_df
 
     logger.warning(

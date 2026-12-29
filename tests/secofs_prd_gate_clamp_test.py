@@ -308,6 +308,14 @@ def test_get_skill_keeps_prd_covering_catalog_span(tmp_path, monkeypatch,
     home = str(tmp_path)
     os.makedirs(os.path.join(home, 'ofs_extents'))
     open(os.path.join(home, 'ofs_extents', 'secofs.shp'), 'w').close()
+    ctl_dir = os.path.join(home, 'control_files')
+    os.makedirs(ctl_dir)
+    with open(os.path.join(ctl_dir, 'secofs_wl_station.ctl'), 'w',
+              encoding='utf-8') as fh:
+        fh.write('8571421 Cambridge CO-OPS\n')
+    with open(os.path.join(ctl_dir, 'secofs_wl_model_station.ctl'), 'w',
+              encoding='utf-8') as fh:
+        fh.write('340 0 38.57 -76.07 8571421 0.0\n')
     node_dir = os.path.join(home, 'data', 'model', '1d_node')
     os.makedirs(node_dir)
     prd_path = os.path.join(node_dir, EXPECTED_PRD)
@@ -345,11 +353,11 @@ def test_get_skill_keeps_prd_covering_catalog_span(tmp_path, monkeypatch,
         Utils=_FakeUtils,
         resolve_asset_path=lambda base, d: os.path.join(base, d),
         init_root_logger=lambda *a, **k: logging.getLogger('e2e')))
-    stub('get_parallel_config', lambda *a, **k: {'parallel_workflow': False})
+    stub('get_parallel_config', lambda *a, **k: {})
     stub('get_station_observations', lambda *a, **k: None)
     stub('station_ctl_file_extract', lambda *_a: [[], [], [], [], [], []])
     stub('reconcile_inventory', lambda *a, **k: None)
-    stub('ofs_ctlfile_extract', lambda *a, **k: READ_OFS_CTL)
+    stub('_parse_ofs_ctl_path', lambda *a, **k: READ_OFS_CTL)
     stub('_get_valid_cached_model', lambda _p: None)
     stub('_set_cached_model', lambda _p, _d: None)
     stub('_close_cached_model', lambda _p: None)

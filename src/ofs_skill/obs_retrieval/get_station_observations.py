@@ -807,51 +807,71 @@ def _fetch_and_format_station(
 
 def _create_station_ctl_file(
     ctl_file_path, prop, datum, start_date, end_date, start_date_full,
-    end_date_full, path, ofs, stationowner, var_list, logger, config_file=None,
+    end_date_full, path, ofs, stationowner, var_list, logger,
+    control_files_path=None, config_file=None,
 ):
-    """Build the station ctl files and return the parsed result for
-    ``ctl_file_path``.
-
-    Runs under ``_ctl_create_lock`` so only one variable thread executes
-    the full ``write_obs_ctlfile`` build; the others queue on the lock,
-    re-check existence after acquiring it, and find the file written by
-    the winning thread. The lock covers only this create path — threads
-    whose ctl file already exists never touch it.
+    """Build only the missing/stale station ctl files and return the parsed
+    result for ``ctl_file_path``.
     """
+    if control_files_path is None:
+        control_files_path = os.path.dirname(ctl_file_path) or '.'
+
     with _ctl_create_lock:
-        read_station_ctl_file = station_ctl_file_extract(ctl_file_path)
-        if read_station_ctl_file is not None:
+        if os.path.isfile(ctl_file_path):
             logger.info(
                 'Station ctl file %s was created by a concurrent '
                 'variable thread; skipping duplicate creation.',
                 ctl_file_path,
             )
-            return read_station_ctl_file
+            return station_ctl_file_extract(ctl_file_path)
+
+        vars_to_build = []
+        for candidate_var in var_list:
+            cand_short = _VAR_TO_NAME.get(candidate_var)
+            if cand_short is None:
+                continue
+            cand_path = f'{control_files_path}/{ofs}_{cand_short}_station.ctl'
+            cand_sig = cache_manifest.run_signature(prop, variable=candidate_var)
+            if not cache_manifest.ensure_fresh(
+                cand_path, cand_sig, control_files_path, 'obs ctl', logger
+            ):
+                vars_to_build.append(candidate_var)
+
+        if not vars_to_build:
+            return station_ctl_file_extract(ctl_file_path)
+
         try:
             logger.info(
-                'Station ctl file not found. Creating station ctl file!. '
-                'This might take a couple of minutes'
+                'Creating station ctl file(s) for %s. '
+                'This might take a couple of minutes',
+                vars_to_build,
             )
             write_obs_ctlfile(
                 start_date, end_date, start_date_full, end_date_full, datum, path, ofs,
-                stationowner, var_list, logger,
-                currents_bins_csv=getattr(
-                    prop, 'currents_bins_csv', None),
+                stationowner, vars_to_build, logger,
+                currents_bins_csv=getattr(prop, 'currents_bins_csv', None),
                 config_file=config_file,
             )
-            read_station_ctl_file = station_ctl_file_extract(ctl_file_path)
-            logger.info('Station ctl file created '
-                        'successfully')
-            return read_station_ctl_file
+            for built_var in vars_to_build:
+                built_short = _VAR_TO_NAME.get(built_var)
+                if built_short is None:
+                    continue
+                built_path = f'{control_files_path}/{ofs}_{built_short}_station.ctl'
+                if os.path.isfile(built_path):
+                    cache_manifest.record_artifact(
+                        built_path,
+                        cache_manifest.run_signature(prop, variable=built_var),
+                        control_files_path,
+                        logger,
+                    )
+            logger.info('Station ctl file(s) created successfully')
+            return station_ctl_file_extract(ctl_file_path)
         except Exception as ex:
             logger.error(
-                'Errors happened when creating station '
-                'ctl files -- %s.',
-                str(ex)
+                'Errors happened when creating station ctl files -- %s.',
+                str(ex),
             )
-            raise Exception('Error happened when '
-                            'creating station '
-                            'ctl files') from ex
+            raise Exception('Error happened when creating station ctl files') from ex
 
 
 def _process_variable_obs(
@@ -946,38 +966,21 @@ def _process_variable_obs(
     cache_manifest.ensure_fresh(
         ctl_file_path, obs_ctl_signature, control_files_path,
         'obs ctl', logger)
-    read_station_ctl_file = station_ctl_file_extract(ctl_file_path)
-
-    if read_station_ctl_file is not None:
-        logger.info('Station ctl file (%s_%s_station.ctl) '
-                    'found in %s. '
-                    'If you instead want to create a new '
-                    'ctl file, change the name or '
-                    'delete the current file.', ofs, name_var,
-                    control_files_path)
+    if os.path.isfile(ctl_file_path):
+        read_station_ctl_file = station_ctl_file_extract(ctl_file_path)
+        logger.info(
+            'Station ctl file (%s_%s_station.ctl) found in %s. '
+            'If you instead want to create a new ctl file, change the name or '
+            'delete the current file.',
+            ofs, name_var, control_files_path,
+        )
     else:
         read_station_ctl_file = _create_station_ctl_file(
             ctl_file_path, prop, datum, start_date, end_date, start_date_full,
             end_date_full, path, ofs, stationowner, var_list, logger,
+            control_files_path=control_files_path,
             config_file=config_file,
         )
-        # Record the signature for every station ctl the build produced, so
-        # sibling variables reuse them and a same-parameter rerun stays fast.
-        if read_station_ctl_file is not None:
-            for other_var in var_list:
-                other_name = _VAR_TO_NAME.get(other_var)
-                if other_name is None:
-                    continue
-                other_path = (
-                    r'' + control_files_path + '/' + ofs +
-                    '_' + other_name + '_station.ctl'
-                )
-                if os.path.isfile(other_path):
-                    cache_manifest.record_artifact(
-                        other_path,
-                        cache_manifest.run_signature(prop, variable=other_var),
-                        control_files_path,
-                        logger)
 
     logger.info('Downloading data found in the station ctl files')
 
@@ -1252,6 +1255,27 @@ def get_station_observations(prop, logger, continuation=None):
     # Inside this loop there is another loop that will go over each line
     # in the station ctl file and will try to download the data from TandC,
     # USGS, and NDBC based on the station data source
+
+    # Validate and build ALL missing/stale station .ctl files across var_list
+    # together before downloading any .obs time series.
+    missing_ctl_paths = []
+    for candidate_var in var_list:
+        cand_short = _VAR_TO_NAME.get(candidate_var)
+        if cand_short is None:
+            continue
+        cand_path = f'{control_files_path}/{ofs}_{cand_short}_station.ctl'
+        cand_sig = cache_manifest.run_signature(prop, variable=candidate_var)
+        if not cache_manifest.ensure_fresh(
+            cand_path, cand_sig, control_files_path, 'obs ctl', logger
+        ):
+            missing_ctl_paths.append(cand_path)
+    if missing_ctl_paths:
+        _create_station_ctl_file(
+            missing_ctl_paths[0], prop, datum, start_date, end_date,
+            start_date_full, end_date_full, path, ofs, stationowner,
+            var_list, logger, control_files_path=control_files_path,
+            config_file=_conf,
+        )
 
     # Read parallel config once to decide variable-level dispatch strategy
     parallel_cfg = get_parallel_config(

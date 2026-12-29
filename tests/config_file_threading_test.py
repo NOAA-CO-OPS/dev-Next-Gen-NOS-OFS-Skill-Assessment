@@ -7,7 +7,7 @@ the user-supplied ``-c conf/ofs_dps.<ofs>.conf`` flag. The visible symptoms:
 - ``local_vdatum`` set in the per-OFS conf never read by
   ``read_vdatum_from_bucket``, so every WL station logged "No
   local_vdatum path configured" + datum offset ``-9990``.
-- ``parallel_workflow`` / ``parallel_plotting`` etc. set in the per-OFS
+- ``parallel_stations`` / ``parallel_plotting`` etc. set in the per-OFS
   conf never read by ``get_parallel_config``, so the pipeline ran
   serially even when the user thought parallelism was enabled.
 
@@ -35,7 +35,7 @@ def custom_conf(tmp_path):
         '\n'
         '[parallelization]\n'
         'parallel_enabled = true\n'
-        'parallel_workflow = true\n'
+        'parallel_stations = true\n'
         'parallel_plotting = true\n'
         'skill_workers = 7\n'
     )
@@ -46,7 +46,7 @@ def test_get_parallel_config_reads_custom_conf(custom_conf):
     """Custom conf values should override repo defaults."""
     cfg = get_parallel_config(config_file=str(custom_conf))
 
-    assert cfg['parallel_workflow'] is True
+    assert cfg['parallel_stations'] is True
     assert cfg['parallel_plotting'] is True
     assert cfg['skill_workers'] == 7
 
@@ -59,10 +59,33 @@ def test_get_parallel_config_no_arg_still_works():
     # is present); we just confirm a complete dict comes back.
     assert isinstance(cfg, dict)
     for required in (
-        'parallel_enabled', 'parallel_workflow', 'parallel_plotting',
+        'parallel_enabled', 'parallel_plotting',
         'parallel_stations', 'parallel_variables',
     ):
         assert required in cfg
+    assert 'parallel_workflow' not in cfg
+
+
+def test_get_parallel_config_warns_on_deprecated_parallel_workflow(
+    tmp_path, caplog
+):
+    """Legacy configs enabling parallel_workflow log a deprecation warning."""
+    conf = tmp_path / 'legacy_parallel_workflow.conf'
+    conf.write_text(
+        '[parallelization]\n'
+        'parallel_enabled = true\n'
+        'parallel_workflow = true\n'
+    )
+    log = logging.getLogger('test_deprecated_parallel_workflow')
+    with caplog.at_level(logging.WARNING, logger=log.name):
+        cfg = get_parallel_config(logger=log, config_file=str(conf))
+
+    assert 'parallel_workflow' not in cfg
+    assert any(
+        "'parallel_workflow' in [parallelization] is deprecated"
+        in rec.getMessage()
+        for rec in caplog.records
+    )
 
 
 def test_read_vdatum_uses_prop_config_file(custom_conf, caplog):
