@@ -24,7 +24,7 @@ Vertical datum conversions are necessary because:
 
 Special handling for:
 - GLOFS models (LEOFS, LMHOFS, LOOFS, LSOFS) using LWD
-- STOFS models using XGEOID20B
+- STOFS models, whose native datum depends on the model and file type
 - WCOFS requiring additional MSL to model-0 conversion
 - SSCOFS with unique vertical datum setup
 
@@ -512,9 +512,10 @@ def get_datum_offset(prop: Any, node: int, model: xr.Dataset,
         * Otherwise converts via '{datum}toLWD' field
         * Sign is inverted except for LEOFS
     - STOFS-3D models:
-        * Native datum is XGEOID20B
-        * If datum='XGEOID20B' and prop.ofsfiletype == 'fields' returns 0
-        * If datum='MSL', prop.ofs == 'stofs_3d_pac', and prop.ofsfiletype == 'stations' returns 0
+        * Native datum of fields files is XGEOID20B for stofs_3d_atl and
+          LMSL for stofs_3d_pac
+        * If datum='XGEOID20B', prop.ofs == 'stofs_3d_atl', and prop.ofsfiletype == 'fields' returns 0
+        * If datum='MSL' and prop.ofs == 'stofs_3d_pac' returns 0
         * If datum='NAVD88', prop.ofs == 'stofs_3d_atl', and prop.ofsfiletype == 'stations' returns 0
         * No conversion file available; coastalmodeling_vdatum
           tool is used instead.
@@ -541,15 +542,16 @@ def get_datum_offset(prop: Any, node: int, model: xr.Dataset,
     # If doing GLOFS and using the LWD datum, no correction is necessary.
     if prop.datum.lower() == 'lwd':
         return 0
-    # If doing STOFS-3D and using the xgeoid20b datum, no correction is necessary.
-    if (prop.ofs in  ['stofs_3d_atl', 'stofs_3d_pac'] and prop.ofsfiletype == 'fields' and
+    # If doing STOFS-3D-Atl fields and using the xgeoid20b datum, no correction
+    # is necessary.
+    if (prop.ofs == 'stofs_3d_atl' and prop.ofsfiletype == 'fields' and
         prop.datum.lower() == 'xgeoid20b'):
         return 0
     if (prop.ofs == 'stofs_3d_atl' and prop.ofsfiletype == 'stations' and
         prop.datum.lower() == 'navd88'):
         return 0
-    if (prop.ofs == 'stofs_3d_pac' and prop.ofsfiletype == 'stations' and
-        prop.datum.lower() == 'msl'):
+    # STOFS-3D-Pac stations and fields files are both referenced to LMSL.
+    if prop.ofs == 'stofs_3d_pac' and prop.datum.lower() == 'msl':
         return 0
     # If doing STOFS-2D-Global and using MSL, no conversion.
     if prop.ofs == 'stofs_2d_glo' and prop.datum.lower() == 'msl':
@@ -846,14 +848,20 @@ def _apply_datum_offset(prop: Any, node: int, model: xr.Dataset,
             elif prop.model_source == 'fvcom':
                 datum_offset = float(datum_field[node])
             elif prop.model_source == 'schism':
-                if 'stofs' in prop.ofs:
+                if prop.ofs == 'stofs_3d_atl':
                     nativedatum = 'xgeoid20b'
+                elif prop.ofs == 'stofs_3d_pac':
+                    nativedatum = 'lmsl'
                 elif prop.ofs == 'loofs2':
                     nativedatum = 'LWD'
+                # coastalmodeling_vdatum names mean sea level 'lmsl', not 'msl'
+                targetdatum = prop.datum.lower()
+                if targetdatum == 'msl':
+                    targetdatum = 'lmsl'
                 dummyval = 10.0
                 _,_,z = vdatum_resilient.convert(
                                     nativedatum,
-                                    prop.datum.lower(),
+                                    targetdatum,
                                     model['SCHISM_hgrid_node_y'][node],
                                     model['SCHISM_hgrid_node_x'][node],
                                     dummyval, #use dummy value
