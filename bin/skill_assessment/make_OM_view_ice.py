@@ -32,6 +32,12 @@ from ofs_skill.obs_retrieval import utils
 from ofs_skill.visualization import plotting_functions
 
 
+def _rgba(color_name: str, alpha: float) -> str:
+    """Convert a Matplotlib color name and alpha to an integer-channel CSS rgba() string."""
+    r, g, b = (int(round(c * 255)) for c in mcolors.to_rgb(color_name))
+    return f'rgba({r}, {g}, {b}, {alpha})'
+
+
 def parameter_validation(argu_list, logger):
     """ Parameter validation """
 
@@ -89,16 +95,12 @@ def make_bar_plots(df1, df2, prop, cast, logger):
     # Marker (OFS) colors
     ofs_colors = ['#e377c2','#17becf','#ff7f0e','#9467bd']
     # Outline (stat) colors
-    csi_stat_colors = ['rgba(' +
-                       str(mcolors.to_rgb('lightseagreen'))
-                       .strip('()') + ', ' + str(1)+')','rgba(' +
-                       str(mcolors.to_rgb('purple'))
-                       .strip('()') + ', ' + str(0.75)+')','rgba(' +
-                       str(mcolors.to_rgb('coral'))
-                       .strip('()') + ', ' + str(0.75)+')']
-    rmse_stat_colors = ['rgba(' +
-                        str(mcolors.to_rgb('grey'))
-                        .strip('()') + ', ' + str(0.75) + ')']
+    csi_stat_colors = [
+        _rgba('lightseagreen', 1),
+        _rgba('purple', 0.75),
+        _rgba('coral', 0.75),
+    ]
+    rmse_stat_colors = [_rgba('grey', 0.75)]
     # Make figure
     fig = make_subplots(
         rows=2, cols=1, vertical_spacing=0.06,

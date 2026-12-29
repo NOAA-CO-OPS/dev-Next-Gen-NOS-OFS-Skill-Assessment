@@ -1,4 +1,4 @@
-ENV_NAME = ofs_dps
+ENV_NAME = plotly_7_testing
 CONDA_RUN = $(_CONDA_EXE_FWD) run -n $(ENV_NAME)
 
 # ---------- cross-platform solver detection (prefer mamba) ----------
@@ -88,10 +88,11 @@ pre-commit:
 # every navd88 <-> mllw conversion fails with ProjError 1029
 # ("File not found or invalid") and the affected stations are dropped.
 #
-# --system-directory puts the grid in $CONDA_PREFIX/share/proj so it is
-# scoped to the environment and applies no matter which account later
-# runs the job. --user-writable-directory would target $HOME and would
-# silently not apply to a scheduled run under a different user.
+# --system-directory puts the grid in $CONDA_PREFIX/share/proj on Unix
+# and %CONDA_PREFIX%/Library/share/proj on Windows so it is scoped to
+# the environment and applies no matter which account later runs the job.
+# --user-writable-directory would target $HOME and would silently not
+# apply to a scheduled run under a different user.
 # projsync is idempotent: a second run prints "already downloaded."
 proj-grids:
 	@echo "Downloading GEOID18 grid (us_noaa_g2018u0.tif, ~15 MB) into the env..."
@@ -104,16 +105,23 @@ proj-grids:
 	   echo "and those stations will be dropped from the skill assessment." && \
 	   exit 1)
 	@echo "Downloading NOAA VDatum grids..."
-	@$(CONDA_RUN) python -c "\
-	import urllib.request, os;\
+	@$(CONDA_RUN) python -c "import os, shutil, sys, urllib.request;\
+	prefix = sys.prefix;\
+	win_proj = os.path.join(prefix, 'Library', 'share', 'proj');\
+	unix_proj = os.path.join(prefix, 'share', 'proj');\
+	is_win_proj = os.path.isfile(os.path.join(win_proj, 'proj.db'));\
+	proj_dir = win_proj if is_win_proj else unix_proj;\
+	os.makedirs(proj_dir, exist_ok=True);\
+	print(f'Target PROJ directory: {proj_dir}');\
+	stale = is_win_proj and os.path.isdir(unix_proj) and not os.path.isfile(os.path.join(unix_proj, 'proj.db'));\
+	[shutil.move(os.path.join(unix_proj, n), os.path.join(win_proj, n)) for n in (os.listdir(unix_proj) if stale else [])];\
+	(shutil.rmtree(unix_proj, ignore_errors=True), print('Migrated stray share/proj grids into Library/share/proj.')) if stale else None;\
 	base_url = 'https://noaa-nos-stofs2d-pds.s3.amazonaws.com/_archive/coastalmodeling-vdatum/';\
 	files = ['us_noaa_nos_LWD-ITRF2020_2020.0_nwldatum_4.7.0_20240621_3.tif', 'us_noaa_nos_IGLD85-ITRF2020_2020.0_nwldatum_4.7.0_20240621_3.tif',\
 	'us_noaa_nos_MLLW-ITRF2020_2020.0_nwldatum_4.7.0_20240621_3.tif','us_noaa_nos_MLW-ITRF2020_2020.0_nwldatum_4.7.0_20240621_3.tif',\
 	'us_noaa_nos_MHHW-ITRF2020_2020.0_nwldatum_4.7.0_20240621_3.tif','us_noaa_nos_MHW-ITRF2020_2020.0_nwldatum_4.7.0_20240621_3.tif',\
 	'us_noaa_nos_LMSL-ITRF2020_2020.0_nwldatum_4.7.0_20240621_3.tif',\
 	'xGEOID20B.tif'];\
-	proj_dir = os.path.join(os.environ['CONDA_PREFIX'], 'share', 'proj');\
-	os.makedirs(proj_dir, exist_ok=True);\
 	[(print(f'{f} already exists.') if os.path.exists(os.path.join(proj_dir, f)) else (urllib.request.urlretrieve(base_url + f, os.path.join(proj_dir, f)), print(f'{f} download complete.'))) for f in files]"
 ## Fast local gate used by pre-push (not the full CI matrix)
 ci-local:

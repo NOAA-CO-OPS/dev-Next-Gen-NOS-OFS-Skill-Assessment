@@ -35,7 +35,7 @@ def plot_fvcom_obc(prop, ds, logger):
     1. Temperature and Salinity vertical transects (animated over time).
     2. Water level (elevation/zeta) spatial transects along the boundary.
     3. Node-by-node water level time series with a dropdown selection menu.
-    4. An interactive Mapbox map showing the geographic locations of OBC nodes.
+    4. An interactive MapLibre map showing the geographic locations of OBC nodes.
 
     The resulting plots are saved as interactive HTML files in the directory
     defined by 'prop.visuals_1d_station_path'.
@@ -359,14 +359,20 @@ def plot_fvcom_obc(prop, ds, logger):
     df['Node'] = df['Node'].astype('string')
     plot_title = prop.ofs.upper() + ' open boundary nodes'
     pio.renderers.default = 'browser'
-    fig = px.scatter_mapbox(df, lat='Y', lon='X',
+    center = (
+        {'lat': float(df['Y'].mean()), 'lon': float(df['X'].mean())}
+        if not df.empty
+        else None
+    )
+    fig = px.scatter_map(df, lat='Y', lon='X',
                      color='Node',  # which column to use to set the color of markers
                      color_discrete_sequence=px.colors.qualitative.Dark24,
-                     mapbox_style='carto-positron',
+                     map_style='carto-positron',
                      hover_data={'X': ':.2f',
                                  'Y': ':.2f',
                                  'Node': ':.0f',
                                  },
+                     center=center,
                      zoom=8,
                      title=plot_title,
                      height=700,
