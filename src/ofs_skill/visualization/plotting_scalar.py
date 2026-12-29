@@ -41,6 +41,7 @@ from ofs_skill.visualization.plotting_functions import (
     get_markerstyles,
     get_title,
     make_cubehelix_palette,
+    model_cycle_label,
 )
 
 if TYPE_CHECKING:
@@ -240,13 +241,8 @@ def oned_scalar_plot(
         # Parse filenames from key
         namekey = None
         try:
-            namekey = [datetime.strftime(datetime.strptime(name.split('.')[2], '%Y%m%d'), '%m-%d-%Y')\
-                       + ' ' + name.split('.')[1] if isinstance(name, str) else '' \
-                       for name in list(now_fores_paired[i].filename)]
-            hovertemplate = f"{seriesname.split(' ')[1]}: %{{y:.2f}}<br><i>Model cycle: %{{text}}<i><extra></extra>"
-        except ValueError:
-            namekey = [name.split('.')[1] if isinstance(name, str) else '' \
-                       for name in list(now_fores_paired[i].filename)]
+            namekey = [model_cycle_label(name)
+                       for name in now_fores_paired[i].filename]
             hovertemplate = f"{seriesname.split(' ')[1]}: %{{y:.2f}}<br><i>Model cycle: %{{text}}<i><extra></extra>"
         except (AttributeError, IndexError):
             logger.error('No hoverinfo filenames available!')

@@ -42,6 +42,7 @@ Revisions:
 from __future__ import annotations
 
 import os
+import re
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from logging import Logger
@@ -60,6 +61,23 @@ from ofs_skill.model_processing.model_file_validation import (
 from ofs_skill.model_processing.netcdf_engine import resolve_engine
 from ofs_skill.obs_retrieval.utils import get_s3_cache_dir
 
+# STOFS date directory, e.g. stofs_3d_pac.20261216
+_STOFS_DATE_DIR = re.compile(r'stofs_\w+\.\d{8}')
+
+
+def _filename_from_path(path):
+    """Model file name to record for one path or URL.
+
+    STOFS file names carry the cycle but not the date, so the date
+    directory is kept: stofs_3d_pac.20261216/stofs_3d_pac.t12z.points.nc.
+    Every other file is recorded by its basename.
+    """
+    path = path.split('::')[-1].split('?')[0].replace('\\', '/')
+    parts = [part for part in path.split('/') if part]
+    if len(parts) > 1 and _STOFS_DATE_DIR.fullmatch(parts[-2]):
+        return '/'.join(parts[-2:])
+    return parts[-1] if parts else ''
+
 
 def _extract_filename_from_encoding(ds):
     """Best-effort extraction of filename from dataset encoding."""
@@ -67,24 +85,18 @@ def _extract_filename_from_encoding(ds):
     for key in ('source', 'original_source'):
         source = ds.encoding.get(key, '')
         if source:
-            if '::' in source:
-                source = source.split('::')[-1]
-            return os.path.basename(source)
+            return _filename_from_path(source)
 
     # Scan all encoding values for a .nc path
     for val in ds.encoding.values():
         if isinstance(val, str) and '.nc' in val:
-            if '::' in val:
-                val = val.split('::')[-1]
-            return os.path.basename(val)
+            return _filename_from_path(val)
 
     # Try variable-level encoding
     for var_name in ds.data_vars:
         var_source = ds[var_name].encoding.get('source', '')
         if var_source:
-            if '::' in var_source:
-                var_source = var_source.split('::')[-1]
-            return os.path.basename(var_source)
+            return _filename_from_path(var_source)
 
     return ''
 
@@ -122,18 +134,15 @@ def make_preprocess_with_filename(urlpaths,prop=None):
     ds.encoding may not contain the original file path. This factory
     creates a closure that tracks call order and falls back to extracting
     the filename from the known urlpaths list.
+
+    For STOFS the filename is stored per time step. STOFS-3D fields files
+    are combined with ``coords='minimal'``, which would keep only the first
+    file's name if it were a scalar.
     """
+    is_stofs = 'stofs' in str(getattr(prop, 'ofs', ''))
     call_count = [0]  # mutable counter for closure
 
     def preprocess_with_filename(ds):
-
-        # Do not assign 'filename' coordinate for STOFS models
-        if prop.ofs in ('stofs_3d_atl', 'stofs_3d_pac'):
-            # Drop filename if it already exists as a variable/coord in the raw netCDF
-            if 'filename' in ds.variables or 'filename' in ds.coords:
-                ds = ds.drop_vars('filename', errors='ignore')
-            return ds
-
         filename = _extract_filename_from_encoding(ds)
         if not filename or filename == 'unknown':
             # Fall back to the original urlpath by call order
@@ -141,13 +150,13 @@ def make_preprocess_with_filename(urlpaths,prop=None):
             if idx < len(urlpaths):
                 path = urlpaths[idx]
                 if isinstance(path, str):
-                    # Strip protocol prefixes
-                    if '::' in path:
-                        path = path.split('::')[-1]
-                    filename = os.path.basename(path)
+                    filename = _filename_from_path(path)
             if not filename:
                 filename = 'unknown'
         call_count[0] += 1
+        if is_stofs and 'time' in ds.dims:
+            return ds.assign_coords(
+                filename=('time', np.full(ds.sizes['time'], filename)))
         return ds.assign_coords(filename=filename)
 
     return preprocess_with_filename
