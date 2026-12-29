@@ -117,6 +117,28 @@ def get_markerstyles() -> list[str]:
     return ['circle', 'square', 'diamond', 'cross', 'x', 'triangle-up', 'pentagon']
 
 
+def model_cycle_label(filename) -> str:
+    """Model cycle for hover text, from a filename-key entry.
+
+    ``cbofs.t00z.20260101.stations.nowcast.nc`` gives ``01-01-2026 t00z``.
+    STOFS names have no date, so it comes from the date directory:
+    ``stofs_3d_pac.20261216/stofs_3d_pac.t12z.points.cwl.nc`` gives
+    ``12-16-2026 t12z``. Without a date only the cycle is returned, and a
+    missing entry (NaN) gives an empty string.
+    """
+    if not isinstance(filename, str):
+        return ''
+    folder, _, basename = filename.rpartition('/')
+    parts = basename.split('.')
+    for text in (parts[2], folder.rpartition('.')[2]):
+        try:
+            date = datetime.strptime(text, '%Y%m%d')
+        except ValueError:
+            continue
+        return f"{date.strftime('%m-%d-%Y')} {parts[1]}"
+    return parts[1]
+
+
 def get_title(
     prop,
     node: str,
