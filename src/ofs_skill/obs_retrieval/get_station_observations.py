@@ -112,8 +112,7 @@ from ofs_skill.obs_retrieval.currents_bins_override import (
 )
 from ofs_skill.obs_retrieval.filter_inventory import (
     normalize_owner_tokens,
-    parse_station_id_list,
-    resolve_station_owners,
+    resolve_prop_stationowner,
 )
 from ofs_skill.obs_retrieval.retrieve_chs_station import retrieve_chs_station
 from ofs_skill.obs_retrieval.retrieve_ndbc_station import retrieve_ndbc_station
@@ -1203,14 +1202,7 @@ def get_station_observations(prop, logger, continuation=None):
         utils.parse_arguments_to_list(stationowner, logger)
     )
     if 'list' in stationowner:
-        raw_ids = utils.Utils(_conf).read_config_section(
-            'station_IDs', logger
-        )['station_id_list']
-        station_list = parse_station_id_list(raw_ids)
-        stationowner = resolve_station_owners(
-            stationowner, station_list, logger
-        )
-        prop.stationowner = ','.join(stationowner)
+        stationowner = resolve_prop_stationowner(prop, logger)
 
     var_list = utils.parse_arguments_to_list(var_list, logger)
 

@@ -472,8 +472,12 @@ if __name__ == '__main__':
         '-so',
         '--Station_Owner',
         required=False,
-        default = 'co-ops,ndbc,usgs,chs',
-        help="'CO-OPS', 'NDBC', 'USGS', 'CHS'", )
+        default='co-ops,ndbc,usgs,chs',
+        help=(
+            'Input station provider to use: '
+            "'CO-OPS', 'NDBC', 'USGS', 'CHS', 'list'"
+        ),
+    )
 
 
     args = parser.parse_args()
