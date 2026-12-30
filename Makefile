@@ -20,7 +20,7 @@ ifeq ($(OS),Windows_NT)
         SOLVER := $(_CONDA_EXE_FWD)
     endif
     # Detect env before setting SHELL so $(shell) uses cmd.exe (always available)
-    _ENV_EXISTS := $(findstring $(ENV_NAME),$(shell "$(SOLVER)" env list 2>NUL))
+    _ENV_EXISTS := $(filter $(ENV_NAME),$(shell "$(SOLVER)" env list 2>NUL))
     # Recipes use POSIX syntax; Git-for-Windows provides sh.exe.
     SHELL := sh
 else
@@ -31,7 +31,7 @@ else
         $(wildcard $(CONDA_PREFIX)/bin/mamba),\
         $(wildcard $(MAMBA_ROOT_PREFIX)/bin/mamba),\
         $(_CONDA_EXE_FWD))
-    _ENV_EXISTS := $(findstring $(ENV_NAME),$(shell $(SOLVER) env list 2>/dev/null))
+    _ENV_EXISTS := $(filter $(ENV_NAME),$(shell $(SOLVER) env list 2>/dev/null))
 endif
 
 .DEFAULT_GOAL := help
