@@ -21,6 +21,7 @@ OFS of interest, and saved as a separate concatenated netcdf.
 
 import argparse
 import os
+import shutil
 import sys
 import urllib.request
 from collections import Counter
@@ -90,6 +91,24 @@ def list_of_urls_glsea(hours_range1, logger, config_file=None):
     return url_list, url_list_backup
 
 
+def _download_file(url, dest_path, timeout=60):
+    req = urllib.request.Request(
+        url,
+        headers={
+            'User-Agent': 'Mozilla/5.0 (compatible; NOAA-OFS-SkillAssessment/1.0)',
+        },
+    )
+    tmp_path = f'{dest_path}.part'
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp_path, 'wb') as out:
+            shutil.copyfileobj(resp, out)
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
 def get_sat(list_of_urls1, list_of_urls2, obs2d_dir, logger):
     """
     This function gets the GLSEA analysiss from API and appends
@@ -98,34 +117,30 @@ def get_sat(list_of_urls1, list_of_urls2, obs2d_dir, logger):
     """
 
     # First try the main Thredds data source
+    first_dest = os.path.join(obs2d_dir, list_of_urls1[0].split('/')[-1])
     try:
         logger.info('Try GLSEA Thredds download...')
-        urllib.request.urlretrieve(
-            list_of_urls1[0], obs2d_dir + r'/' +\
-                f'{list_of_urls1[0]}'.split('/')[-1]
-            )
+        if not os.path.isfile(first_dest):
+            _download_file(list_of_urls1[0], first_dest)
         logger.info('Thredds is responding!')
         list_of_urls = list_of_urls1
-    except (ValueError, HTTPError, Exception):
-        logger.info('Thredds is not responding. Switching to ERDDAP!')
+    except (ValueError, HTTPError, Exception) as ex:
+        logger.warning('Thredds failed (%s). Switching to ERDDAP!', ex)
         list_of_urls = list_of_urls2
 
     list_of_files = []
     for idx, sat_dat in enumerate(list_of_urls):
+        dest_path = os.path.join(obs2d_dir, sat_dat.split('/')[-1])
         try:
             logger.info(f'Downloading GLSEA satellite data: {sat_dat}')
-            if not os.path.isfile(obs2d_dir+r'/'+f'{sat_dat}'.split('/')[-1]):
-                urllib.request.urlretrieve(
-                    sat_dat, obs2d_dir + r'/' + f'{sat_dat}'.split('/')[-1]
-                    )
+            if not os.path.isfile(dest_path):
+                _download_file(sat_dat, dest_path)
         except (ValueError, HTTPError, Exception) as ex:
             error_message = f"""Error: {str (ex)}. GLSEA failed {sat_dat}!!"""
             logger.error(error_message)
             sys.exit(-1)
 
-        list_of_files.append(
-            obs2d_dir + r'/' + f'{sat_dat}'.split('/')[-1]
-        )
+        list_of_files.append(dest_path)
 
     return list_of_files
 
@@ -148,12 +163,11 @@ def concat_sat(list_of_files, obs2d_dir, logger):
         logger.error(f'Error happened at Concatenation: {str(ex)}')
         sys.exit(-1)
 
-    save_path = (
-        obs2d_dir
-        + r'/'
-        + f'{list_of_files[0]}'.split('/')[-1].split('00-')[-1].split('.')[0]
+    save_path = os.path.join(
+        obs2d_dir,
+        os.path.basename(list_of_files[0]).split('00-')[-1].split('.')[0]
         + '_concat'
-        + '.nc'
+        + '.nc',
     )
     logger.info('Saving concatenated GLSEA file to netcdf...')
     try:

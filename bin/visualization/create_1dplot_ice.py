@@ -583,6 +583,7 @@ def create_1dplot_icestats(prop, time_all, logger):
             range=[0, 100],
             row=2, col=i+1,
         )
+        ss_ymin = -1
         if np.isnan(dflist[i].SS).all() is False:
             ss_ymin = np.floor(np.nanmin(dflist[i].SS))
             if ss_ymin > -1:
