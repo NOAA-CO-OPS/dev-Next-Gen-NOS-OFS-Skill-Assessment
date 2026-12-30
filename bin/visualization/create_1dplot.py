@@ -92,6 +92,10 @@ from ofs_skill.model_processing import (
     validate_secofs_local_vdatum,
 )
 from ofs_skill.obs_retrieval import parse_arguments_to_list, utils
+from ofs_skill.obs_retrieval.filter_inventory import (
+    normalize_owner_tokens,
+    resolve_prop_stationowner,
+)
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 from ofs_skill.obs_retrieval.utils import get_parallel_config
 from ofs_skill.obs_retrieval.vdatum_resilient import validate_proj_vdatum_grids
@@ -1286,9 +1290,10 @@ def create_1dplot(prop, logger):
         )
         sys.exit()
     restrict_adcirc_variables(prop, logger)
-    # If using 'list' for station providers, add all providers
-    if 'list' in prop.stationowner:
-        prop.stationowner = 'co-ops,ndbc,usgs,chs,list'
+    # If using 'list' for station providers, infer required providers from
+    # station_id_list before any cache-manifest signature check runs.
+    if 'list' in normalize_owner_tokens(prop.stationowner):
+        prop.stationowner = resolve_prop_stationowner(prop, logger)
 
     logger.info('Parameter validation complete!')
     logger.info('Making directory tree...')

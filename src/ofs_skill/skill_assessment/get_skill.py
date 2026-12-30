@@ -32,6 +32,10 @@ from ofs_skill.model_processing.station_ledger import (
 )
 from ofs_skill.model_processing.station_ledger_inventory import reconcile_inventory
 from ofs_skill.obs_retrieval import parse_arguments_to_list, utils
+from ofs_skill.obs_retrieval.filter_inventory import (
+    normalize_owner_tokens,
+    resolve_prop_stationowner,
+)
 from ofs_skill.obs_retrieval.get_station_observations import get_station_observations
 from ofs_skill.obs_retrieval.station_ctl_file_extract import station_ctl_file_extract
 from ofs_skill.obs_retrieval.utils import get_parallel_config
@@ -1706,6 +1710,8 @@ def get_skill(prop, logger):
 
     # Parse incoming arguments stored in prop from string to a list
     prop.stationowner = parse_arguments_to_list(prop.stationowner, logger)
+    if 'list' in normalize_owner_tokens(prop.stationowner):
+        prop.stationowner = resolve_prop_stationowner(prop, logger)
     prop.var_list = parse_arguments_to_list(prop.var_list, logger)
 
     # Start Date and End Date validation

@@ -110,6 +110,10 @@ from ofs_skill.obs_retrieval import (
 from ofs_skill.obs_retrieval.currents_bins_override import (
     split_virtual_currents_id,
 )
+from ofs_skill.obs_retrieval.filter_inventory import (
+    normalize_owner_tokens,
+    resolve_prop_stationowner,
+)
 from ofs_skill.obs_retrieval.retrieve_chs_station import retrieve_chs_station
 from ofs_skill.obs_retrieval.retrieve_ndbc_station import retrieve_ndbc_station
 from ofs_skill.obs_retrieval.retrieve_t_and_c_station import (
@@ -828,6 +832,19 @@ def _create_station_ctl_file(
             )
             return read_station_ctl_file
         try:
+            ctl_dir = os.path.dirname(ctl_file_path) or '.'
+            for other_var in var_list:
+                other_name = _VAR_TO_NAME.get(other_var)
+                if other_name is None:
+                    continue
+                other_path = f'{ctl_dir}/{ofs}_{other_name}_station.ctl'
+                cache_manifest.ensure_fresh(
+                    other_path,
+                    cache_manifest.run_signature(prop, variable=other_var),
+                    ctl_dir,
+                    'obs ctl',
+                    logger,
+                )
             logger.info(
                 'Station ctl file not found. Creating station ctl file!. '
                 'This might take a couple of minutes'
@@ -1194,7 +1211,12 @@ def get_station_observations(prop, logger, continuation=None):
                        ['datum_list']).split(' ')
 
     # Parse arguments to lists
-    stationowner = utils.parse_arguments_to_list(stationowner, logger)
+    stationowner = normalize_owner_tokens(
+        utils.parse_arguments_to_list(stationowner, logger)
+    )
+    if 'list' in stationowner:
+        stationowner = resolve_prop_stationowner(prop, logger)
+
     var_list = utils.parse_arguments_to_list(var_list, logger)
 
     # parameter validation

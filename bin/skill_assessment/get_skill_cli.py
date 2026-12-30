@@ -77,7 +77,8 @@ if __name__ == '__main__':
         required=False,
         default='co-ops,ndbc,usgs,chs',
         help='Input station provider to use in skill assessment: '
-        "'CO-OPS', 'NDBC', 'USGS', 'CHS',", )
+        "'CO-OPS', 'NDBC', 'USGS', 'CHS', 'list'",
+    )
     parser.add_argument(
         '-vs',
         '--Var_Selection',

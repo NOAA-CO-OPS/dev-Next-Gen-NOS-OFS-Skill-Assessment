@@ -172,7 +172,11 @@ def main(argv=None):
         '-so',
         '--Station_Owner',
         required=False,
-        help="'CO-OPS', 'NDBC', 'USGS', 'CHS'", )
+        help=(
+            'Input station provider to use: '
+            "'CO-OPS', 'NDBC', 'USGS', 'CHS', 'list'"
+        ),
+    )
     parser.add_argument(
         '-vs',
         '--Var_Selection',

@@ -120,8 +120,12 @@ if __name__ == '__main__':
         '-so',
         '--Station_Owner',
         required=False,
-        default = 'co-ops,ndbc,usgs,chs',
-        help="'CO-OPS','NDBC','USGS', 'CHS'", )
+        default='co-ops,ndbc,usgs,chs',
+        help=(
+            'Input station provider to use: '
+            "'CO-OPS', 'NDBC', 'USGS', 'CHS', 'list'"
+        ),
+    )
     parser.add_argument(
         '-c', '--config',
         help='Path to configuration file (default: conf/ofs_dps.conf)')

@@ -92,7 +92,12 @@ from shapely.geometry import Point, Polygon
 from ofs_skill.obs_retrieval import (
     utils,
 )
-from ofs_skill.obs_retrieval.filter_inventory import filter_inventory
+from ofs_skill.obs_retrieval.filter_inventory import (
+    filter_inventory,
+    normalize_owner_tokens,
+    parse_station_id_list,
+    resolve_station_owners,
+)
 from ofs_skill.obs_retrieval.inventory_chs_station import inventory_chs_station
 from ofs_skill.obs_retrieval.inventory_ndbc_station import inventory_ndbc_station
 from ofs_skill.obs_retrieval.inventory_t_c_station import inventory_t_c_station
@@ -253,7 +258,16 @@ def get_inventory_datasets(geo, t_c, usgs, ndbc, chs, logger):
                 if col not in df.columns:
                     df[col] = True  # Default to True for backwards compatibility
 
-    dataset = pd.concat([t_c, usgs, ndbc, chs], ignore_index=True)
+    dfs = [df for df in (t_c, usgs, ndbc, chs) if df is not None]
+    if not dfs:
+        return pd.DataFrame(
+            columns=['Source', 'ID', 'X', 'Y', 'Name', *var_cols]
+        )
+    dataset = pd.concat(dfs, ignore_index=True)
+    if dataset.empty:
+        return pd.DataFrame(
+            columns=['Source', 'ID', 'X', 'Y', 'Name', *var_cols]
+        )
 
     # Defensive dedup on (Source, ID). Per-source inventories already
     # enforce ID uniqueness, so this is a no-op for healthy inputs; if a
@@ -371,11 +385,17 @@ def ofs_inventory_stations(ofs, start_date, end_date, path, stationowner,
 
     dir_params = utils.Utils(config_file).read_config_section(
         'directories', logger)
+    stationowner = normalize_owner_tokens(stationowner)
+
     station_list = []
     if 'list' in stationowner:
-        station_list = (utils.Utils(config_file).
-                        read_config_section('station_IDs', logger)\
-                        ['station_id_list']).replace(',','').split(' ')
+        raw_ids = utils.Utils(config_file).read_config_section(
+            'station_IDs', logger
+        )['station_id_list']
+        station_list = parse_station_id_list(raw_ids)
+        stationowner = resolve_station_owners(
+            stationowner, station_list, logger
+        )
 
     # parameter validation
     ofs_extents_path = utils.resolve_asset_path(path, dir_params['ofs_extents_dir'])
@@ -458,8 +478,12 @@ if __name__ == '__main__':
         '-so',
         '--Station_Owner',
         required=False,
-        default = 'co-ops,ndbc,usgs,chs',
-        help="'CO-OPS', 'NDBC', 'USGS', 'CHS'", )
+        default='co-ops,ndbc,usgs,chs',
+        help=(
+            'Input station provider to use: '
+            "'CO-OPS', 'NDBC', 'USGS', 'CHS', 'list'"
+        ),
+    )
 
 
     args = parser.parse_args()
