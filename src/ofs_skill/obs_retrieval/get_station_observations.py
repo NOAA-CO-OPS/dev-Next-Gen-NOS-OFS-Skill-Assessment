@@ -832,6 +832,19 @@ def _create_station_ctl_file(
             )
             return read_station_ctl_file
         try:
+            ctl_dir = os.path.dirname(ctl_file_path) or '.'
+            for other_var in var_list:
+                other_name = _VAR_TO_NAME.get(other_var)
+                if other_name is None:
+                    continue
+                other_path = f'{ctl_dir}/{ofs}_{other_name}_station.ctl'
+                cache_manifest.ensure_fresh(
+                    other_path,
+                    cache_manifest.run_signature(prop, variable=other_var),
+                    ctl_dir,
+                    'obs ctl',
+                    logger,
+                )
             logger.info(
                 'Station ctl file not found. Creating station ctl file!. '
                 'This might take a couple of minutes'

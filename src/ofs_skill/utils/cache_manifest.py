@@ -33,6 +33,7 @@ import contextlib
 import json
 import os
 import threading
+from typing import Any
 
 from ofs_skill.utils.timeseries_coverage import (
     is_within_directory,
@@ -143,6 +144,62 @@ def file_fingerprint(path: str | None) -> list | None:
     return [os.path.abspath(path), stat.st_mtime_ns, stat.st_size]
 
 
+def _owner_tokens(stationowner: Any) -> list[str]:
+    """Flatten a stationowner string or sequence into lowercase tokens."""
+    if stationowner is None:
+        return []
+    if isinstance(stationowner, str):
+        raw = stationowner
+    elif isinstance(stationowner, list | tuple | set):
+        raw = ','.join(str(v) for v in stationowner)
+    else:
+        raw = str(stationowner)
+    return [
+        t.strip().lower()
+        for t in raw.replace(',', ' ').split()
+        if t.strip()
+    ]
+
+
+def _station_id_list_for_signature(
+    config_file: str | None = None,
+) -> list[str] | None:
+    """Return sorted lowercase station IDs from ``[station_IDs]``, or None.
+
+    Folded into run and inventory signatures when ``'list'`` is active in
+    ``stationowner`` so editing ``station_id_list`` invalidates cached
+    inventories, control files, and downstream artifacts, while reordering
+    IDs, changing case, or editing comments does not.
+    """
+    try:
+        import configparser
+
+        from ofs_skill.obs_retrieval.filter_inventory import (
+            parse_station_id_list,
+        )
+        from ofs_skill.obs_retrieval.utils import Utils
+
+        _conf: str | os.PathLike[str] | None = config_file
+        if not _conf:
+            _conf = Utils().get_config_file()
+        elif not os.path.isfile(_conf):
+            _conf = Utils(os.fspath(_conf)).get_config_file()
+
+        parser = configparser.ConfigParser(interpolation=None)
+        if _conf and os.path.isfile(_conf):
+            parser.read(_conf, encoding='utf-8')
+
+        if parser.has_option('station_IDs', 'station_id_list'):
+            raw_ids = parser.get('station_IDs', 'station_id_list')
+            return sorted(
+                {s.lower() for s in parse_station_id_list(raw_ids)}
+            )
+        return None
+    except Exception:
+        # Degrade gracefully if the config section/file is malformed or missing
+        return None
+
+
 def run_signature(prop, *, variable=None, extra=None) -> dict:
     """Build the parameter set that determines a cached artifact's validity.
 
@@ -151,17 +208,23 @@ def run_signature(prop, *, variable=None, extra=None) -> dict:
     scopes per-variable artifacts (obs/model/paired); ``extra`` lets a caller
     add gate-specific keys (e.g. ``whichcast`` for ``.prd``/``.int``).
     """
+    stationowner = getattr(prop, 'stationowner', None)
     sig = {
         'ofs': _normalize(getattr(prop, 'ofs', None)),
         'start_date_full': _normalize_date(getattr(prop, 'start_date_full', None)),
         'end_date_full': _normalize_date(getattr(prop, 'end_date_full', None)),
         'ofsfiletype': _normalize(getattr(prop, 'ofsfiletype', None)),
         'datum': _normalize(getattr(prop, 'datum', None)),
-        'stationowner': _normalize(getattr(prop, 'stationowner', None)),
+        'stationowner': _normalize(stationowner),
         'currents_bins_csv': file_fingerprint(
             getattr(prop, 'currents_bins_csv', None)),
         'user_input_location': _normalize(getattr(prop, 'user_input_location', False)),
     }
+    if 'list' in _owner_tokens(stationowner):
+        _list_conf = getattr(prop, 'config_file', None)
+        sig['station_id_list'] = _station_id_list_for_signature(
+            str(_list_conf) if _list_conf else None
+        )
 
     # Fold in the custom XY file fingerprint if the user override is active
     user_loc = getattr(prop, 'user_input_location', False)
@@ -198,7 +261,7 @@ def run_signature(prop, *, variable=None, extra=None) -> dict:
     return sig
 
 def inventory_signature(ofs, start_date, end_date, stationowner,
-                        currents_bins_csv=None) -> dict:
+                        currents_bins_csv=None, config_file=None) -> dict:
     """Signature for the shared station inventory CSV.
 
     The inventory is built before a ``prop`` exists, so it cannot go through
@@ -207,13 +270,18 @@ def inventory_signature(ofs, start_date, end_date, stationowner,
     included) do not have to reach into the private ``_normalize`` helpers
     to construct a matching stamp.
     """
-    return {
+    sig = {
         'ofs': _normalize(ofs),
         'start_date': _normalize_date(start_date),
         'end_date': _normalize_date(end_date),
         'stationowner': _normalize(stationowner),
         'currents_bins_csv': file_fingerprint(currents_bins_csv),
     }
+    if 'list' in _owner_tokens(stationowner):
+        sig['station_id_list'] = _station_id_list_for_signature(
+            str(config_file) if config_file else None
+        )
+    return sig
 
 
 def _index_path(directory: str) -> str:
